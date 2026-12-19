@@ -4,13 +4,13 @@ factory:
   executionProfiles:
     economy:
       codex:
-        model: gpt-5.6 luna
-        reasoningEffort: medium
+        model: gpt-6-luna
+        reasoningEffort: high
     standard:
       codex:
-        model: gpt-5.6 luna
-        reasoningEffort: high
+        model: gpt-6-luna
+        reasoningEffort: xhigh
     strong:
       codex:
-        model: gpt-5.6 luna
-        reasoningEffort: extra high
+        model: gpt-6-luna
+        reasoningEffort: max
