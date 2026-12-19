@@ -1,0 +1,16 @@
+version: 1
+
+factory:
+  executionProfiles:
+    economy:
+      codex:
+        model: gpt-5.6 luna
+        reasoningEffort: medium
+    standard:
+      codex:
+        model: gpt-5.6 luna
+        reasoningEffort: high
+    strong:
+      codex:
+        model: gpt-5.6 luna
+        reasoningEffort: extra high
