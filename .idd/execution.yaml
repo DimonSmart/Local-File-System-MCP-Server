@@ -9,7 +9,7 @@ factory:
     standard:
       codex:
         model: gpt-6-luna
-        reasoningEffort: xhigh
+        reasoningEffort: high
     strong:
       codex:
         model: gpt-6-luna

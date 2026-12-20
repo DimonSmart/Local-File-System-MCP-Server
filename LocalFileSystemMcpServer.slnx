@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/LocalFileSystemMcpServer/LocalFileSystemMcpServer.csproj" />
+  <Project Path="tests/LocalFileSystemMcpServer.Tests/LocalFileSystemMcpServer.Tests.csproj" />
+</Solution>
