@@ -38,7 +38,7 @@ public sealed record FileSystemDeleteResult(string Path, bool Deleted);
 
 public sealed record FileSystemMoveResult(string SourcePath, string DestinationPath, bool Overwritten);
 
-public sealed class FileSystemOperations(RootedPathResolver pathResolver)
+public sealed class FileSystemOperations(RootedPathResolver pathResolver, ProtectedGitConfigGuard? protectedGitConfig = null)
 {
     private const int MaximumResponseBytes = 65_536;
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -51,6 +51,8 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         cancellationToken.ThrowIfCancellationRequested();
         var source = pathResolver.ResolveExistingPath(sourcePath);
         var destination = pathResolver.ResolveDirectoryCreationPath(destinationPath);
+        protectedGitConfig?.EnsureMutationAllowed(sourcePath, source);
+        protectedGitConfig?.EnsureMutationAllowed(destinationPath, destination);
         if (IsSelectedRoot(source) || IsSelectedRoot(destination))
             throw new FileSystemOperationException("root_move_forbidden", "The selected root cannot be moved or replaced. Choose paths beneath the root.");
         if (string.Equals(source, destination, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -98,6 +100,7 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var targetPath = pathResolver.ResolveExistingPath(relativePath);
+        protectedGitConfig?.EnsureMutationAllowed(relativePath, targetPath);
         if (string.Equals(
                 System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(targetPath)),
                 System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(pathResolver.RootPath)),
@@ -214,6 +217,7 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var targetPath = pathResolver.ResolveDirectoryCreationPath(relativePath);
+        protectedGitConfig?.EnsureMutationAllowed(relativePath, targetPath);
         if (File.Exists(targetPath))
         {
             throw new FileSystemOperationException(
@@ -280,6 +284,7 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         }
 
         var targetPath = pathResolver.ResolveDirectoryCreationPath(relativePath);
+        protectedGitConfig?.EnsureMutationAllowed(relativePath, targetPath);
         if (Directory.Exists(targetPath))
         {
             throw new FileSystemOperationException("not_a_file", $"Path '{relativePath}' is a directory. Choose a file path.");
@@ -302,6 +307,7 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
 
             Directory.CreateDirectory(parentPath);
             targetPath = pathResolver.ResolveDirectoryCreationPath(relativePath);
+            protectedGitConfig?.EnsureMutationAllowed(relativePath, targetPath);
 
             if (Directory.Exists(targetPath))
             {
@@ -401,6 +407,7 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
             throw new FileSystemOperationException("invalid_hash", "expectedSha256 must contain exactly 64 hexadecimal characters representing a SHA-256 hash.");
 
         var target = pathResolver.ResolveExistingPath(relativePath);
+        protectedGitConfig?.EnsureMutationAllowed(relativePath, target);
         try
         {
             if (Directory.Exists(target)) throw new FileSystemOperationException("not_a_file", $"Path '{relativePath}' is a directory, not a file.");
@@ -436,63 +443,140 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         catch (IOException ex) { throw new FileSystemOperationException("io_error", $"File '{relativePath}' could not be edited: {ex.Message}"); }
     }
 
-    public async Task<FileSystemApplyPatchResult> ApplyPatchAsync(
-        string relativePath,
+    public async Task<IReadOnlyList<FileSystemApplyPatchResult>> ApplyPatchAsync(
         string patch,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (patch.StartsWith("--- /dev/null\n", StringComparison.Ordinal) || patch.StartsWith("--- /dev/null\r\n", StringComparison.Ordinal))
-        {
-            return await CreateFileFromPatchAsync(relativePath, patch, cancellationToken);
-        }
-        if (patch.Contains("+++ /dev/null\n", StringComparison.Ordinal) || patch.Contains("+++ /dev/null\r\n", StringComparison.Ordinal))
-        {
-            return await DeleteFileFromPatchAsync(relativePath, patch, cancellationToken);
-        }
-        var targetPath = ResolvePatchTargetPath(relativePath, relativePath);
-        if (Directory.Exists(targetPath))
-        {
-            throw new FileSystemOperationException("not_a_file", $"Path '{relativePath}' is a directory. Choose an existing file to patch.");
-        }
-
         if (string.IsNullOrWhiteSpace(patch))
         {
-            throw CreatePatchException("invalid_patch", relativePath, "(empty patch)", "Provide a unified diff with file headers and at least one hunk.");
+            throw CreatePatchException("invalid_patch", "(patch)", "(empty patch)", "Provide a unified diff with file headers and at least one hunk.");
         }
 
-        var patchLines = SplitUnifiedPatchLines(patch, relativePath);
-        var hunkStart = ValidateUnifiedPatchHeaders(patchLines, relativePath, targetPath);
+        var lines = SplitUnifiedPatchLines(patch, "(patch)");
+        var sections = ParseUnifiedPatchSections(lines);
+        var prepared = new List<PreparedFilePatch>(sections.Count);
+        foreach (var section in sections)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            prepared.Add(await PreparePatchSectionAsync(section, cancellationToken));
+        }
 
+        foreach (var item in prepared)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await EnsurePreparedPatchIsCurrentAsync(item, cancellationToken);
+        }
+
+        var results = new List<FileSystemApplyPatchResult>(prepared.Count);
+        foreach (var item in prepared)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            results.Add(await WritePreparedPatchAsync(item, cancellationToken));
+        }
+
+        return results;
+    }
+
+    private async Task<PreparedFilePatch> PreparePatchSectionAsync(PatchSection section, CancellationToken cancellationToken)
+    {
+        string targetPath;
         try
         {
-            var originalBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
-            var hasUtf8Bom = originalBytes.Length >= 3 && originalBytes[0] == 0xEF && originalBytes[1] == 0xBB && originalBytes[2] == 0xBF;
-            string originalText;
+            targetPath = section.IsCreation
+                ? ResolvePatchCreationPath(section.Path)
+                : ResolvePatchTargetPath(section.Path, section.Path);
+            protectedGitConfig?.EnsureMutationAllowed(section.Path, targetPath);
+        }
+        catch (FileSystemOperationException exception)
+        {
+            throw CreatePatchException(exception.Code, section.Path, section.HeaderFragment, exception.Message);
+        }
+
+        if (section.IsCreation && (File.Exists(targetPath) || Directory.Exists(targetPath)))
+        {
+            throw CreatePatchException("path_exists", section.Path, section.HeaderFragment, "The target already exists and cannot be created by a patch.");
+        }
+
+        if (!section.IsCreation && Directory.Exists(targetPath))
+        {
+            throw CreatePatchException("not_a_file", section.Path, section.HeaderFragment, "The patch target is a directory. Choose a file instead.");
+        }
+
+        byte[]? originalBytes = null;
+        var hasUtf8Bom = false;
+        string originalText = string.Empty;
+        if (!section.IsCreation)
+        {
+            try
+            {
+                originalBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
+            }
+            catch (FileNotFoundException)
+            {
+                throw CreatePatchException("path_not_found", section.Path, section.HeaderFragment, "The file no longer exists under the selected root.");
+            }
+            catch (DirectoryNotFoundException)
+            {
+                throw CreatePatchException("path_not_found", section.Path, section.HeaderFragment, "The file no longer exists under the selected root.");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw CreatePatchException("access_denied", section.Path, section.HeaderFragment, "The file cannot be read for patch preflight.");
+            }
+            catch (IOException exception)
+            {
+                throw CreatePatchException("io_error", section.Path, section.HeaderFragment, $"The file could not be read for patch preflight: {exception.Message}");
+            }
+
+            hasUtf8Bom = originalBytes.Length >= 3 && originalBytes[0] == 0xEF && originalBytes[1] == 0xBB && originalBytes[2] == 0xBF;
             try
             {
                 originalText = StrictUtf8.GetString(originalBytes, hasUtf8Bom ? 3 : 0, originalBytes.Length - (hasUtf8Bom ? 3 : 0));
             }
             catch (DecoderFallbackException)
             {
-                throw new FileSystemOperationException("not_utf8_text", $"File '{relativePath}' is not valid UTF-8 text and cannot be patched.");
+                throw CreatePatchException("not_utf8_text", section.Path, section.HeaderFragment, "The file is not valid UTF-8 text and cannot be patched.");
             }
 
             if (originalText.Contains('\0'))
             {
-                throw new FileSystemOperationException("not_utf8_text", $"File '{relativePath}' contains binary data and cannot be patched as text.");
+                throw CreatePatchException("not_utf8_text", section.Path, section.HeaderFragment, "The file contains binary data and cannot be patched as text.");
+            }
+        }
+
+        IReadOnlyList<PatchFileLine> sourceLines = section.IsCreation ? Array.Empty<PatchFileLine>() : ParsePatchFileLines(originalText);
+        List<PatchFileLine> updatedLines;
+        int hunkCount;
+        if (section.Lines.Count == 2)
+        {
+            if (section.IsDeletion && originalBytes?.Length != 0)
+            {
+                throw CreatePatchException("patch_not_applicable", section.Path, section.HeaderFragment, "A deletion without hunks can remove only an empty file.");
             }
 
-            var sourceLines = ParsePatchFileLines(originalText);
-            var updatedLines = ApplyUnifiedHunks(sourceLines, patchLines, hunkStart, relativePath, out var hunkCount);
+            updatedLines = [];
+            hunkCount = 0;
+        }
+        else
+        {
+            updatedLines = ApplyUnifiedHunks(sourceLines, section.Lines, 2, section.Path, out hunkCount);
+        }
+        if (section.IsDeletion && updatedLines.Count != 0)
+        {
+            throw CreatePatchException("partial_deletion", section.Path, section.Lines[^1], "Deletion hunks must remove the entire file.");
+        }
+
+        byte[]? updatedBytes = null;
+        if (!section.IsDeletion)
+        {
             var updatedText = string.Concat(updatedLines.Select(line => line.Text + line.Terminator));
-            if (string.Equals(originalText, updatedText, StringComparison.Ordinal))
+            if (!section.IsCreation && string.Equals(originalText, updatedText, StringComparison.Ordinal))
             {
-                throw CreatePatchException("patch_no_changes", relativePath, patchLines[^1], "The patch does not change the file.");
+                throw CreatePatchException("patch_no_changes", section.Path, section.Lines[^1], "The patch does not change the file.");
             }
 
             var updatedBody = StrictUtf8.GetBytes(updatedText);
-            byte[] updatedBytes;
             if (hasUtf8Bom)
             {
                 updatedBytes = new byte[updatedBody.Length + 3];
@@ -505,19 +589,48 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
             {
                 updatedBytes = updatedBody;
             }
+        }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            var currentTargetPath = ResolvePatchTargetPath(relativePath, relativePath);
-            if (!PathsEqual(targetPath, currentTargetPath))
+        return new PreparedFilePatch(section, targetPath, originalBytes, updatedBytes, hunkCount);
+    }
+
+    private async Task EnsurePreparedPatchIsCurrentAsync(PreparedFilePatch item, CancellationToken cancellationToken)
+    {
+        var section = item.Section;
+        string currentPath;
+        try
+        {
+            currentPath = section.IsCreation
+                ? ResolvePatchCreationPath(section.Path)
+                : ResolvePatchTargetPath(section.Path, section.Path);
+        }
+        catch (FileSystemOperationException exception)
+        {
+            throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, exception.Message);
+        }
+
+        if (!PathsEqual(item.TargetPath, currentPath))
+        {
+            throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, "The path resolved to a different target after preflight. Read the file again and retry.");
+        }
+
+        if (section.IsCreation)
+        {
+            if (File.Exists(currentPath) || Directory.Exists(currentPath))
             {
-                throw CreatePatchException("path_changed", relativePath, patchLines[0], "The path resolved to a different file while the patch was being prepared. Read the file again and retry.");
+                throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, "The target was created after patch preflight. Read the file again and retry.");
             }
 
-            await File.WriteAllBytesAsync(targetPath, updatedBytes, cancellationToken);
-            return new FileSystemApplyPatchResult(
-                relativePath,
-                Convert.ToHexString(SHA256.HashData(updatedBytes)).ToLowerInvariant(),
-                hunkCount);
+            return;
+        }
+
+        try
+        {
+            var currentBytes = await File.ReadAllBytesAsync(currentPath, cancellationToken);
+            if (item.OriginalBytes is null || !currentBytes.AsSpan().SequenceEqual(item.OriginalBytes))
+            {
+                throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, "The file changed after patch preflight. Read it again and retry.");
+            }
         }
         catch (FileSystemOperationException)
         {
@@ -525,122 +638,297 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         }
         catch (FileNotFoundException)
         {
-            throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root.");
+            throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, "The file no longer exists after patch preflight. Read it again and retry.");
         }
         catch (DirectoryNotFoundException)
         {
-            throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root.");
+            throw CreatePatchException("path_changed", section.Path, section.HeaderFragment, "The file no longer exists after patch preflight. Read it again and retry.");
+        }
+    }
+
+    private static async Task<FileSystemApplyPatchResult> WritePreparedPatchAsync(PreparedFilePatch item, CancellationToken cancellationToken)
+    {
+        var section = item.Section;
+        try
+        {
+            if (section.IsDeletion)
+            {
+                File.Delete(item.TargetPath);
+                return new FileSystemApplyPatchResult(section.Path, null, item.HunkCount, true);
+            }
+
+            var bytes = item.UpdatedBytes ?? throw new InvalidOperationException("A non-deletion patch must contain prepared file bytes.");
+            if (section.IsCreation)
+            {
+                await using var stream = new FileStream(item.TargetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await stream.WriteAsync(bytes, cancellationToken);
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(item.TargetPath, bytes, cancellationToken);
+            }
+
+            return new FileSystemApplyPatchResult(section.Path, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), item.HunkCount);
         }
         catch (UnauthorizedAccessException)
         {
-            throw new FileSystemOperationException("access_denied", $"File '{relativePath}' cannot be patched.");
+            throw CreatePatchException("access_denied", section.Path, section.HeaderFragment, "The file cannot be changed.");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw CreatePatchException("path_not_found", section.Path, section.HeaderFragment, "The file or parent directory no longer exists under the selected root.");
+        }
+        catch (FileNotFoundException)
+        {
+            throw CreatePatchException("path_not_found", section.Path, section.HeaderFragment, "The file no longer exists under the selected root.");
         }
         catch (IOException exception)
         {
-            throw new FileSystemOperationException("io_error", $"File '{relativePath}' could not be patched: {exception.Message}");
+            throw CreatePatchException("io_error", section.Path, section.HeaderFragment, $"The file could not be changed: {exception.Message}");
         }
     }
 
-    private async Task<FileSystemApplyPatchResult> DeleteFileFromPatchAsync(string relativePath, string patch, CancellationToken cancellationToken)
+    private List<PatchSection> ParseUnifiedPatchSections(IReadOnlyList<string> lines)
     {
-        var targetPath = ResolvePatchTargetPath(relativePath, relativePath);
-        if (Directory.Exists(targetPath))
-            throw new FileSystemOperationException("not_a_file", $"Path '{relativePath}' is a directory. Choose an existing file to delete.");
-        var lines = SplitUnifiedPatchLines(patch, relativePath);
-        if (lines.Count < 4 || !lines[1].Equals("+++ /dev/null", StringComparison.Ordinal))
-            throw CreatePatchException("invalid_patch", relativePath, lines.ElementAtOrDefault(1) ?? "(missing new file header)", "A deletion patch must end its file headers with '+++ /dev/null'.");
-        var oldPath = ParseUnifiedFileHeaderPath(lines[0], "--- ", relativePath);
-        var candidates = oldPath.StartsWith("a/", StringComparison.Ordinal) ? new[] { oldPath[2..], oldPath } : new[] { oldPath };
-        var matches = candidates.Any(candidate => {
-            try { ValidateRelativePatchPath(candidate); return PathsEqual(pathResolver.ResolveExistingPath(candidate), targetPath); }
-            catch (FileSystemOperationException) { return false; }
-        });
-        if (!matches)
-            throw CreatePatchException("patch_path_mismatch", relativePath, lines[0], "The old-side header must identify the requested existing file under the selected root.");
-        if (!File.Exists(targetPath))
-            throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' does not exist under the selected root.");
-        var hunkStart = ValidateDeletionPatchHeaders(lines, relativePath, targetPath);
-        byte[] originalBytes;
-        try { originalBytes = await File.ReadAllBytesAsync(targetPath, cancellationToken); }
-        catch (FileNotFoundException) { throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root."); }
-        catch (DirectoryNotFoundException) { throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root."); }
-        catch (UnauthorizedAccessException) { throw new FileSystemOperationException("access_denied", $"File '{relativePath}' cannot be read for deletion."); }
-        catch (IOException ex) { throw new FileSystemOperationException("io_error", $"File '{relativePath}' could not be read for deletion: {ex.Message}"); }
-        var hasBom = originalBytes.Length >= 3 && originalBytes[0] == 0xEF && originalBytes[1] == 0xBB && originalBytes[2] == 0xBF;
-        string original;
-        try { original = StrictUtf8.GetString(originalBytes, hasBom ? 3 : 0, originalBytes.Length - (hasBom ? 3 : 0)); }
-        catch (DecoderFallbackException) { throw new FileSystemOperationException("not_utf8_text", $"File '{relativePath}' is not valid UTF-8 text and cannot be patched."); }
-        if (original.Contains('\0'))
-            throw new FileSystemOperationException("not_utf8_text", $"File '{relativePath}' contains binary data and cannot be patched as text.");
-        var sourceLines = ParsePatchFileLines(original);
-        var remainder = ApplyUnifiedHunks(sourceLines, lines, hunkStart, relativePath, out var hunkCount);
-        if (remainder.Count != 0)
-            throw CreatePatchException("partial_deletion", relativePath, lines[^1], "Deletion hunks must remove the entire file.");
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!PathsEqual(targetPath, ResolvePatchTargetPath(relativePath, relativePath)))
-            throw new FileSystemOperationException("path_changed", $"Path '{relativePath}' changed while the patch was being prepared.");
-        try { File.Delete(targetPath); }
-        catch (FileNotFoundException) { throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root."); }
-        catch (DirectoryNotFoundException) { throw new FileSystemOperationException("path_not_found", $"File '{relativePath}' no longer exists under the selected root."); }
-        catch (UnauthorizedAccessException) { throw new FileSystemOperationException("access_denied", $"File '{relativePath}' cannot be deleted."); }
-        catch (IOException ex) { throw new FileSystemOperationException("io_error", $"File '{relativePath}' could not be deleted: {ex.Message}"); }
-        return new FileSystemApplyPatchResult(relativePath, null, hunkCount, true);
-    }
-
-    private int ValidateDeletionPatchHeaders(IReadOnlyList<string> lines, string relativePath, string targetPath)
-    {
-        var oldPath = ParseUnifiedFileHeaderPath(lines[0], "--- ", relativePath);
-        var oldResolved = ResolveUnifiedHeaderPath(oldPath, "a", targetPath, relativePath, lines[0]);
-        if (!PathsEqual(oldResolved, targetPath))
-            throw CreatePatchException("patch_path_mismatch", relativePath, lines[0], "The old-side header must identify the requested existing file.");
-        var start = 2;
-        if (lines[start].StartsWith("@@ ", StringComparison.Ordinal)) return start;
-        throw CreatePatchException("invalid_patch", relativePath, lines[start], "A unified diff must contain at least one hunk header.");
-    }
-
-    private async Task<FileSystemApplyPatchResult> CreateFileFromPatchAsync(string relativePath, string patch, CancellationToken cancellationToken)
-    {
-        var targetPath = ResolvePatchCreationPath(relativePath);
-        var patchLines = SplitUnifiedPatchLines(patch, relativePath);
-        if (patchLines.Count < 4 || patchLines[0] != "--- /dev/null" || !patchLines[1].StartsWith("+++ ", StringComparison.Ordinal))
-            throw CreatePatchException("invalid_patch", relativePath, patchLines.FirstOrDefault() ?? "(empty patch)", "A new-file patch must start with '--- /dev/null' followed by one '+++' header.");
-        var headerPath = ParseUnifiedFileHeaderPath(patchLines[1], "+++ ", relativePath);
-        if (headerPath is "/dev/null" or "NUL")
-            throw CreatePatchException("unsupported_patch", relativePath, patchLines[1], "Deletion patches are not supported.");
-        var candidates = headerPath.StartsWith("b/", StringComparison.Ordinal) ? new[] { headerPath[2..], headerPath } : new[] { headerPath };
-        var matches = false;
-        foreach (var candidate in candidates)
+        var sections = new List<PatchSection>();
+        var targets = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var index = 0;
+        while (index < lines.Count)
         {
-            try
+            while (index < lines.Count && lines[index].Length == 0)
             {
-                ValidateRelativePatchPath(candidate);
-                if (PathsEqual(pathResolver.ResolveDirectoryCreationPath(candidate), targetPath)) matches = true;
+                index++;
             }
-            catch (FileSystemOperationException ex) when (ex.Code != "path_outside_root") { }
+
+            if (index >= lines.Count)
+            {
+                break;
+            }
+
+            string? gitOldPath = null;
+            string? gitNewPath = null;
+            var newFileMode = false;
+            var deletedFileMode = false;
+            if (lines[index].StartsWith("diff --git ", StringComparison.Ordinal))
+            {
+                (gitOldPath, gitNewPath) = ParseGitDiffHeader(lines[index], "(patch)");
+                index++;
+                while (index < lines.Count && !lines[index].StartsWith("--- ", StringComparison.Ordinal))
+                {
+                    var metadata = lines[index];
+                    if (metadata.StartsWith("index ", StringComparison.Ordinal))
+                    {
+                        index++;
+                        continue;
+                    }
+
+                    if (metadata.StartsWith("new file mode ", StringComparison.Ordinal))
+                    {
+                        newFileMode = true;
+                        index++;
+                        continue;
+                    }
+
+                    if (metadata.StartsWith("deleted file mode ", StringComparison.Ordinal))
+                    {
+                        deletedFileMode = true;
+                        index++;
+                        continue;
+                    }
+
+                    if (metadata.StartsWith("rename ", StringComparison.Ordinal) || metadata.StartsWith("copy ", StringComparison.Ordinal))
+                    {
+                        throw CreatePatchException("unsupported_patch", "(patch)", metadata, "Rename and copy patches are not supported.");
+                    }
+
+                    throw CreatePatchException("invalid_patch", "(patch)", metadata, "Expected file headers after the optional Git diff metadata.");
+                }
+            }
+
+            if (index + 1 >= lines.Count || !lines[index].StartsWith("--- ", StringComparison.Ordinal))
+            {
+                var fragment = index < lines.Count ? lines[index] : "(missing file headers)";
+                throw CreatePatchException("invalid_patch", "(patch)", fragment, "Each file section must begin with a '---' header followed by a '+++' header.");
+            }
+
+            var headerIndex = index;
+            var oldHeader = lines[index++];
+            var newHeader = lines[index++];
+            if (!newHeader.StartsWith("+++ ", StringComparison.Ordinal))
+            {
+                throw CreatePatchException("invalid_patch", "(patch)", newHeader, "The '+++' header must follow the '---' header.");
+            }
+
+            var oldValue = ParseUnifiedFileHeaderPath(oldHeader, "--- ", "(patch)");
+            var newValue = ParseUnifiedFileHeaderPath(newHeader, "+++ ", "(patch)");
+            var oldIsNull = IsNullDiffPath(oldValue);
+            var newIsNull = IsNullDiffPath(newValue);
+            if (oldIsNull && newIsNull)
+            {
+                throw CreatePatchException("invalid_patch", "(patch)", $"{oldHeader} | {newHeader}", "A file section cannot use /dev/null for both headers.");
+            }
+
+            var isCreation = oldIsNull;
+            var isDeletion = newIsNull;
+            if ((newFileMode && !isCreation) || (deletedFileMode && !isDeletion) || (newFileMode && deletedFileMode))
+            {
+                throw CreatePatchException("invalid_patch", "(patch)", lines[headerIndex], "Git file mode metadata does not match the creation or deletion headers.");
+            }
+
+            var oldRelativePath = oldIsNull ? null : NormalizeDiffHeaderPath(oldValue, "a", oldHeader);
+            var newRelativePath = newIsNull ? null : NormalizeDiffHeaderPath(newValue, "b", newHeader);
+            var relativePath = oldRelativePath ?? newRelativePath!;
+            var targetPath = ResolveDiffHeaderTarget(relativePath, oldRelativePath is null ? newHeader : oldHeader);
+            if (oldRelativePath is not null && newRelativePath is not null)
+            {
+                var newTargetPath = ResolveDiffHeaderTarget(newRelativePath, newHeader);
+                if (!PathsEqual(targetPath, newTargetPath))
+                {
+                    throw CreatePatchException("patch_path_mismatch", relativePath, $"{oldHeader} | {newHeader}", "The old and new headers must identify the same file. Rename patches are not supported.");
+                }
+            }
+
+            if (gitOldPath is not null && gitNewPath is not null)
+            {
+                var gitFragment = $"diff --git {gitOldPath} {gitNewPath}";
+                var gitOldRelative = NormalizeDiffHeaderPath(gitOldPath, "a", gitFragment);
+                var gitNewRelative = NormalizeDiffHeaderPath(gitNewPath, "b", gitFragment);
+                var gitOldTarget = ResolveDiffHeaderTarget(gitOldRelative, gitFragment);
+                var gitNewTarget = ResolveDiffHeaderTarget(gitNewRelative, gitFragment);
+                if (!PathsEqual(gitOldTarget, targetPath) || !PathsEqual(gitNewTarget, targetPath))
+                {
+                    throw CreatePatchException("patch_path_mismatch", relativePath, gitFragment, "The Git diff header does not identify the file named by the unified file headers.");
+                }
+            }
+
+            var sectionEnd = FindUnifiedHunkSectionEnd(lines, index, relativePath, isCreation || isDeletion);
+            var sectionLines = lines.Skip(headerIndex).Take(sectionEnd - headerIndex).ToArray();
+            var targetKey = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(targetPath));
+            if (!targets.Add(targetKey))
+            {
+                throw CreatePatchException("duplicate_patch_path", relativePath, oldHeader, "Each file may appear only once in a patch.");
+            }
+
+            sections.Add(new PatchSection(relativePath, isCreation, isDeletion, sectionLines, $"{oldHeader} | {newHeader}"));
+            index = sectionEnd;
         }
-        if (!matches)
-            throw CreatePatchException("patch_path_mismatch", relativePath, patchLines[1], "The new-side header must identify the requested new file under the selected root.");
-        if (File.Exists(targetPath) || Directory.Exists(targetPath))
-            throw new FileSystemOperationException("path_exists", $"Path '{relativePath}' already exists and cannot be created by a patch.");
-        var hunkStart = 2;
-        if (hunkStart >= patchLines.Count || !patchLines[hunkStart].StartsWith("@@ ", StringComparison.Ordinal))
-            throw CreatePatchException("invalid_patch", relativePath, hunkStart < patchLines.Count ? patchLines[hunkStart] : "(missing hunk)", "A new-file patch must contain at least one hunk.");
-        var updatedLines = ApplyUnifiedHunks(Array.Empty<PatchFileLine>(), patchLines, hunkStart, relativePath, out var hunkCount);
-        var bytes = StrictUtf8.GetBytes(string.Concat(updatedLines.Select(line => line.Text + line.Terminator)));
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!PathsEqual(targetPath, ResolvePatchCreationPath(relativePath)))
-            throw new FileSystemOperationException("path_changed", $"Path '{relativePath}' changed while the patch was being prepared.");
+
+        if (sections.Count == 0)
+        {
+            throw CreatePatchException("invalid_patch", "(patch)", "(empty patch)", "Provide at least one unified diff file section.");
+        }
+
+        return sections;
+    }
+
+    private int FindUnifiedHunkSectionEnd(IReadOnlyList<string> lines, int hunkStart, string relativePath, bool allowNoHunks)
+    {
+        var index = hunkStart;
+        var hunkCount = 0;
+        while (index < lines.Count && lines[index].StartsWith("@@ ", StringComparison.Ordinal))
+        {
+            var hunkHeader = lines[index];
+            var match = UnifiedHunkHeader.Match(hunkHeader);
+            if (!match.Success)
+            {
+                throw CreatePatchException("invalid_patch", relativePath, hunkHeader, "Expected a valid unified hunk header such as '@@ -1,2 +1,2 @@'.");
+            }
+
+            var oldCount = match.Groups["oldCount"].Success ? ParseHunkNumber(match.Groups["oldCount"].Value, hunkHeader, relativePath) : 1;
+            var newCount = match.Groups["newCount"].Success ? ParseHunkNumber(match.Groups["newCount"].Value, hunkHeader, relativePath) : 1;
+            index++;
+            var consumedOld = 0;
+            var consumedNew = 0;
+            while (consumedOld < oldCount || consumedNew < newCount)
+            {
+                if (index >= lines.Count)
+                {
+                    throw CreatePatchException("invalid_patch", relativePath, "(end of patch)", "The hunk ended before its declared line counts were satisfied.");
+                }
+
+                var patchLine = lines[index++];
+                if (patchLine.Length == 0 || patchLine[0] is not (' ' or '-' or '+'))
+                {
+                    throw CreatePatchException("invalid_patch", relativePath, patchLine, "Hunk lines must start with a space, '+' or '-'.");
+                }
+
+                if (patchLine[0] is ' ' or '-')
+                {
+                    consumedOld++;
+                }
+
+                if (patchLine[0] is ' ' or '+')
+                {
+                    consumedNew++;
+                }
+
+                if (consumedOld > oldCount || consumedNew > newCount)
+                {
+                    throw CreatePatchException("invalid_patch", relativePath, patchLine, "The hunk contains more lines than its header declares.");
+                }
+
+                if (index < lines.Count && lines[index] == "\\ No newline at end of file")
+                {
+                    index++;
+                }
+            }
+
+            hunkCount++;
+        }
+
+        if (hunkCount == 0 && !allowNoHunks)
+        {
+            var fragment = hunkStart < lines.Count ? lines[hunkStart] : "(missing hunk)";
+            throw CreatePatchException("invalid_patch", relativePath, fragment, "A unified diff file section must contain at least one hunk.");
+        }
+
+        if (index < lines.Count && lines[index].Length != 0 &&
+            !lines[index].StartsWith("diff --git ", StringComparison.Ordinal) &&
+            !lines[index].StartsWith("--- ", StringComparison.Ordinal))
+        {
+            throw CreatePatchException("invalid_patch", relativePath, lines[index], "Unexpected content after the file's hunks.");
+        }
+
+        return index;
+    }
+
+    private string NormalizeDiffHeaderPath(string headerPath, string prefix, string fragment)
+    {
+        if (IsNullDiffPath(headerPath))
+        {
+            throw CreatePatchException("invalid_patch", "(patch)", fragment, "A /dev/null header does not identify a file path.");
+        }
+
+        var relativePath = headerPath.StartsWith($"{prefix}/", StringComparison.Ordinal)
+            ? headerPath[(prefix.Length + 1)..]
+            : headerPath;
         try
         {
-            await using var stream = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            await stream.WriteAsync(bytes, cancellationToken);
+            ValidateRelativePatchPath(relativePath);
         }
-        catch (UnauthorizedAccessException) { throw new FileSystemOperationException("access_denied", $"File '{relativePath}' cannot be created."); }
-        catch (DirectoryNotFoundException) { throw new FileSystemOperationException("path_not_found", $"Parent directory for '{relativePath}' does not exist under the selected root."); }
-        catch (IOException ex) { throw new FileSystemOperationException("io_error", $"File '{relativePath}' could not be created: {ex.Message}"); }
-        return new FileSystemApplyPatchResult(relativePath, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), hunkCount);
+        catch (FileSystemOperationException exception)
+        {
+            throw CreatePatchException(exception.Code, relativePath, fragment, exception.Message);
+        }
+
+        return relativePath;
     }
 
+    private string ResolveDiffHeaderTarget(string relativePath, string fragment)
+    {
+        try
+        {
+            ValidateRelativePatchPath(relativePath);
+            return pathResolver.ResolveDirectoryCreationPath(relativePath);
+        }
+        catch (FileSystemOperationException exception)
+        {
+            throw CreatePatchException(exception.Code, relativePath, fragment, exception.Message);
+        }
+    }
+
+    private static bool IsNullDiffPath(string path) =>
+        path.Equals("/dev/null", StringComparison.OrdinalIgnoreCase) || path.Equals("NUL", StringComparison.OrdinalIgnoreCase);
     private string ResolvePatchCreationPath(string path)
     {
         try
@@ -742,89 +1030,6 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         return lines;
     }
 
-    private int ValidateUnifiedPatchHeaders(IReadOnlyList<string> lines, string relativePath, string targetPath)
-    {
-        var index = 0;
-        string? gitOldPath = null;
-        string? gitNewPath = null;
-        var sawIndexHeader = false;
-        while (index < lines.Count && !lines[index].StartsWith("--- ", StringComparison.Ordinal))
-        {
-            var line = lines[index];
-            if (line.StartsWith("diff --git ", StringComparison.Ordinal))
-            {
-                if (gitOldPath is not null)
-                {
-                    throw CreatePatchException("unsupported_patch", relativePath, line, "A patch may modify only one file.");
-                }
-
-                (gitOldPath, gitNewPath) = ParseGitDiffHeader(line, relativePath);
-                index++;
-                continue;
-            }
-
-            if (line.StartsWith("index ", StringComparison.Ordinal) && gitOldPath is not null && !sawIndexHeader)
-            {
-                sawIndexHeader = true;
-                index++;
-                continue;
-            }
-
-            if (line.StartsWith("new file mode ", StringComparison.Ordinal) ||
-                line.StartsWith("deleted file mode ", StringComparison.Ordinal) ||
-                line.StartsWith("rename from ", StringComparison.Ordinal) ||
-                line.StartsWith("rename to ", StringComparison.Ordinal) ||
-                line.StartsWith("copy from ", StringComparison.Ordinal) ||
-                line.StartsWith("copy to ", StringComparison.Ordinal))
-            {
-                throw CreatePatchException("unsupported_patch", relativePath, line, "File creation, deletion, rename, and copy patches are not supported.");
-            }
-
-            throw CreatePatchException("invalid_patch", relativePath, line, "Expected one unified diff file header ('---' and '+++') before the hunks.");
-        }
-
-        if (index + 2 >= lines.Count || !lines[index].StartsWith("--- ", StringComparison.Ordinal))
-        {
-            var fragment = index < lines.Count ? lines[index] : "(missing file headers)";
-            throw CreatePatchException("invalid_patch", relativePath, fragment, "Provide exactly one '---' file header followed by one '+++' file header and at least one hunk.");
-        }
-
-        var oldHeader = lines[index];
-        var newHeader = lines[index + 1];
-        if (!newHeader.StartsWith("+++ ", StringComparison.Ordinal))
-        {
-            throw CreatePatchException("invalid_patch", relativePath, newHeader, "The '+++' header must follow the '---' header.");
-        }
-
-        var oldPath = ParseUnifiedFileHeaderPath(oldHeader, "--- ", relativePath);
-        var newPath = ParseUnifiedFileHeaderPath(newHeader, "+++ ", relativePath);
-        var oldResolved = ResolveUnifiedHeaderPath(oldPath, "a", targetPath, relativePath, oldHeader);
-        var newResolved = ResolveUnifiedHeaderPath(newPath, "b", targetPath, relativePath, newHeader);
-        if (!PathsEqual(oldResolved, newResolved))
-        {
-            throw CreatePatchException("patch_path_mismatch", relativePath, $"{oldHeader} | {newHeader}", "The old and new headers must identify the same existing file.");
-        }
-
-        if (gitOldPath is not null && gitNewPath is not null)
-        {
-            var gitOldResolved = ResolveUnifiedHeaderPath(gitOldPath, "a", targetPath, relativePath, $"diff --git {gitOldPath} {gitNewPath}");
-            var gitNewResolved = ResolveUnifiedHeaderPath(gitNewPath, "b", targetPath, relativePath, $"diff --git {gitOldPath} {gitNewPath}");
-            if (!PathsEqual(gitOldResolved, oldResolved) || !PathsEqual(gitNewResolved, newResolved))
-            {
-                throw CreatePatchException("patch_path_mismatch", relativePath, $"diff --git {gitOldPath} {gitNewPath}", "The Git diff header does not identify the file named by the unified file headers.");
-            }
-        }
-
-        var hunkStart = index + 2;
-        if (hunkStart >= lines.Count || !lines[hunkStart].StartsWith("@@ ", StringComparison.Ordinal))
-        {
-            var fragment = hunkStart < lines.Count ? lines[hunkStart] : "(missing hunk)";
-            throw CreatePatchException("invalid_patch", relativePath, fragment, "A unified diff must contain at least one hunk header.");
-        }
-
-        return hunkStart;
-    }
-
     private static (string OldPath, string NewPath) ParseGitDiffHeader(string line, string relativePath)
     {
         var position = "diff --git ".Length;
@@ -920,11 +1125,6 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
             throw CreatePatchException("invalid_patch", relativePath, line, "The file header must name an existing file.");
         }
 
-        if (value.Equals("/dev/null", StringComparison.OrdinalIgnoreCase) || value.Equals("NUL", StringComparison.OrdinalIgnoreCase))
-        {
-            throw CreatePatchException("unsupported_patch", relativePath, line, "File creation and deletion patches are not supported.");
-        }
-
         return value;
     }
 
@@ -1000,58 +1200,6 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
         {
             throw CreatePatchException("invalid_patch", relativePath, fragment, "The quoted file path is not valid UTF-8.");
         }
-    }
-
-    private string ResolveUnifiedHeaderPath(string headerPath, string prefix, string targetPath, string relativePath, string fragment)
-    {
-        try
-        {
-            ValidateRelativePatchPath(headerPath);
-        }
-        catch (FileSystemOperationException exception)
-        {
-            throw CreatePatchException(exception.Code, relativePath, fragment, $"Header path '{headerPath}' is invalid: {exception.Message}");
-        }
-
-        var candidates = new List<string>();
-        var prefixed = $"{prefix}/";
-        if (headerPath.StartsWith(prefixed, StringComparison.Ordinal))
-        {
-            candidates.Add(headerPath[prefixed.Length..]);
-        }
-
-        candidates.Add(headerPath);
-        FileSystemOperationException? lastError = null;
-        foreach (var candidate in candidates)
-        {
-            if (candidate.Length == 0)
-            {
-                continue;
-            }
-
-            try
-            {
-                ValidateRelativePatchPath(candidate);
-                var resolved = pathResolver.ResolveExistingPath(candidate);
-                if (PathsEqual(resolved, targetPath))
-                {
-                    return resolved;
-                }
-            }
-            catch (FileSystemOperationException exception)
-            {
-                lastError = exception;
-                if (exception.Code == "path_outside_root")
-                {
-                    throw CreatePatchException(exception.Code, relativePath, fragment, $"Header path '{headerPath}' leaves the selected root.");
-                }
-            }
-        }
-
-        var detail = lastError?.Code == "path_not_found"
-            ? $"Header path '{headerPath}' does not identify the requested existing file '{relativePath}'."
-            : $"Header path '{headerPath}' must identify the requested existing file '{relativePath}'.";
-        throw CreatePatchException("patch_path_mismatch", relativePath, fragment, detail);
     }
 
     private List<PatchFileLine> ApplyUnifiedHunks(
@@ -1506,6 +1654,20 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver)
 
         return (builder.ToString(), true);
     }
+
+    private sealed record PatchSection(
+        string Path,
+        bool IsCreation,
+        bool IsDeletion,
+        IReadOnlyList<string> Lines,
+        string HeaderFragment);
+
+    private sealed record PreparedFilePatch(
+        PatchSection Section,
+        string TargetPath,
+        byte[]? OriginalBytes,
+        byte[]? UpdatedBytes,
+        int HunkCount);
 
     private sealed record PatchFileLine(string Text, string Terminator, bool ExplicitNoNewlineMarker = false);
 

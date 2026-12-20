@@ -6,11 +6,12 @@ public enum ServerTransport
     Http
 }
 
-public sealed record ServerOptions(string RootPath, ServerTransport Transport, int HttpPort)
+public sealed record ServerOptions(string? RootPath, string? ConfigPath, ServerTransport Transport, int HttpPort)
 {
     public static ServerOptions Parse(IReadOnlyList<string> args)
     {
         string? rootPath = null;
+        string? configPath = null;
         var transport = ServerTransport.Stdio;
         var httpPort = 3001;
         var portSpecified = false;
@@ -31,6 +32,20 @@ public sealed record ServerOptions(string RootPath, ServerTransport Transport, i
                     }
 
                     rootPath = args[++index];
+                    break;
+
+                case "--config":
+                    if (configPath is not null)
+                    {
+                        throw new ServerStartupException("Specify --config only once.");
+                    }
+
+                    if (index + 1 >= args.Count || string.IsNullOrWhiteSpace(args[index + 1]))
+                    {
+                        throw new ServerStartupException("--config requires a path to a JSON project catalog.");
+                    }
+
+                    configPath = args[++index];
                     break;
 
                 case "--transport":
@@ -59,9 +74,14 @@ public sealed record ServerOptions(string RootPath, ServerTransport Transport, i
             }
         }
 
-        if (rootPath is null)
+        if (rootPath is null && configPath is null)
         {
-            throw new ServerStartupException("--root is required. Example: LocalFileSystemMcpServer --root \"C:\\Projects\\my-app\".");
+            throw new ServerStartupException("Specify either --root for one project or --config for a JSON project catalog. Example: LocalFileSystemMcpServer --root \"C:\\Projects\\my-app\".");
+        }
+
+        if (rootPath is not null && configPath is not null)
+        {
+            throw new ServerStartupException("Specify either --root or --config, not both.");
         }
 
         if (transport == ServerTransport.Stdio && portSpecified)
@@ -69,7 +89,7 @@ public sealed record ServerOptions(string RootPath, ServerTransport Transport, i
             throw new ServerStartupException("--port can be used only with --transport http.");
         }
 
-        return new ServerOptions(rootPath, transport, httpPort);
+        return new ServerOptions(rootPath, configPath, transport, httpPort);
     }
 }
 

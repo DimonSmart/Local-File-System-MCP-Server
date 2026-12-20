@@ -1,13 +1,14 @@
 using System.ComponentModel;
 using System.Text.Json;
 using LocalFileSystemMcpServer.FileSystem;
+using LocalFileSystemMcpServer.Projects;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace LocalFileSystemMcpServer.Mcp;
 
 [McpServerToolType]
-public sealed class FileSystemTreeTools(FileSystemTreeOperations operations)
+public sealed class FileSystemTreeTools(ProjectOperationResolver projects)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -20,15 +21,21 @@ public sealed class FileSystemTreeTools(FileSystemTreeOperations operations)
         [Description("Optional fs_glob-style glob applied to file paths relative to startDirectory. Directories remain visible and traversable regardless of this filter.")] string? fileFilter = null,
         [Description("Include hidden entries whose names start with a dot or have the platform Hidden attribute. Defaults to false.")] bool includeHidden = false,
         [Description("Apply .gitignore rules and exclude .git, bin, obj, node_modules, and .vs directories. Defaults to true.")] bool respectDefaultExclusions = true,
+        [Description("Project alias from list_projects. Required in catalog mode and omitted with --root startup.")] string? projectId = null,
         CancellationToken cancellationToken = default)
     {
         try
         {
+            var operations = projects.Resolve(projectId).Tree;
             var result = operations.Tree(startDirectory, maxDepth, resultLimit, fileFilter, includeHidden, respectDefaultExclusions, cancellationToken);
             return new CallToolResult
             {
                 Content = [new TextContentBlock { Text = JsonSerializer.Serialize(result, JsonOptions) }]
             };
+        }
+        catch (ProjectSelectionException exception)
+        {
+            return ProjectToolErrors.Create(exception);
         }
         catch (FileSystemOperationException exception)
         {

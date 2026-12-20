@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using LocalFileSystemMcpServer.FileSystem;
+using LocalFileSystemMcpServer.Projects;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 
@@ -56,15 +57,28 @@ public sealed class ProcessOperations : IHostedService
     private const int OutputReadBufferSize = 4096;
     private readonly object _gate = new();
     private readonly Dictionary<string, ManagedProcess> _managedProcesses = new(StringComparer.Ordinal);
-    private readonly ServerRoot _root;
+    private readonly ConfiguredProject? _defaultProject;
     private readonly ProcessManagementOptions _options;
+    private readonly DockerContainerManager? _docker;
     private bool _stopping;
 
-    public ProcessOperations(ServerRoot root, IOptions<ProcessManagementOptions> options)
+    public ProcessOperations(IOptions<ProcessManagementOptions> options, DockerContainerManager docker)
     {
-        _root = root;
+        _options = options.Value;
+        _docker = docker;
+        ValidateOptions(_options);
+    }
+
+    public ProcessOperations(IOptions<ProcessManagementOptions> options)
+    {
         _options = options.Value;
         ValidateOptions(_options);
+    }
+
+    public ProcessOperations(ServerRoot root, IOptions<ProcessManagementOptions> options)
+        : this(options)
+    {
+        _defaultProject = ProjectCatalog.ForSingleRoot(root).Projects[0];
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -83,10 +97,11 @@ public sealed class ProcessOperations : IHostedService
         TimeSpan waitDuration,
         IReadOnlyDictionary<string, string>? environment = null,
         string? workingDirectory = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ConfiguredProject? project = null)
     {
         ValidateWaitDuration(waitDuration);
-        var managedProcess = Launch(executable, arguments, environment, workingDirectory);
+        var managedProcess = await LaunchAsync(ResolveProject(project), executable, arguments, environment, workingDirectory);
         if (managedProcess.Completion.IsCompleted)
         {
             await managedProcess.Completion;
@@ -109,26 +124,27 @@ public sealed class ProcessOperations : IHostedService
         return CreateRunResult(managedProcess);
     }
 
-    public Task<ProcessRunResult> StartProcessAsync(
+    public async Task<ProcessRunResult> StartProcessAsync(
         string executable,
         IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment = null,
-        string? workingDirectory = null)
+        string? workingDirectory = null,
+        ConfiguredProject? project = null)
     {
-        var managedProcess = Launch(executable, arguments, environment, workingDirectory);
+        var managedProcess = await LaunchAsync(ResolveProject(project), executable, arguments, environment, workingDirectory);
         lock (_gate)
         {
-            return Task.FromResult(new ProcessRunResult(
+            return new ProcessRunResult(
                 managedProcess.Id,
                 ToStateName(managedProcess.State),
                 managedProcess.ExitCode,
-                FailureCode: managedProcess.FailureCode));
+                FailureCode: managedProcess.FailureCode);
         }
     }
 
-    public ProcessStatusResult GetStatus(string processId)
+    public ProcessStatusResult GetStatus(string processId, ConfiguredProject? project = null)
     {
-        var managedProcess = GetManagedProcess(processId);
+        var managedProcess = GetManagedProcess(processId, ResolveProject(project));
         lock (_gate)
         {
             return ToStatus(managedProcess);
@@ -138,10 +154,11 @@ public sealed class ProcessOperations : IHostedService
     public async Task<ProcessWaitResult> WaitAsync(
         string processId,
         TimeSpan waitDuration,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ConfiguredProject? project = null)
     {
         ValidateWaitDuration(waitDuration);
-        var managedProcess = GetManagedProcess(processId);
+        var managedProcess = GetManagedProcess(processId, ResolveProject(project));
         if (!managedProcess.Completion.IsCompleted)
         {
             var delay = Task.Delay(waitDuration, cancellationToken);
@@ -170,7 +187,8 @@ public sealed class ProcessOperations : IHostedService
         string stream = "combined",
         long? position = null,
         int? lastLines = null,
-        int? maxResponseBytes = null)
+        int? maxResponseBytes = null,
+        ConfiguredProject? project = null)
     {
         if (string.IsNullOrWhiteSpace(stream))
         {
@@ -203,7 +221,7 @@ public sealed class ProcessOperations : IHostedService
             throw new ProcessOperationException("invalid_request", "maxResponseBytes must be greater than zero.");
         }
 
-        var managedProcess = GetManagedProcess(processId);
+        var managedProcess = GetManagedProcess(processId, ResolveProject(project));
         var responseLimit = Math.Min(maxResponseBytes ?? 16_384, _options.MaxResponseBytes);
         var buffer = managedProcess.Output.GetSnapshot(normalizedStream);
         var requestedPosition = position ?? buffer.StartPosition;
@@ -247,10 +265,10 @@ public sealed class ProcessOperations : IHostedService
         }
     }
 
-    public async Task<ProcessStatusResult> CancelAsync(string processId)
+    public async Task<ProcessStatusResult> CancelAsync(string processId, ConfiguredProject? project = null)
     {
-        var managedProcess = GetManagedProcess(processId);
-        var terminated = TryTerminate(managedProcess, TerminationReason.Cancelled);
+        var managedProcess = GetManagedProcess(processId, ResolveProject(project));
+        var terminated = await TryTerminateAsync(managedProcess, TerminationReason.Cancelled).ConfigureAwait(false);
         if (!terminated && IsRunning(managedProcess))
         {
             var process = managedProcess.Process;
@@ -267,17 +285,19 @@ public sealed class ProcessOperations : IHostedService
         }
     }
 
-    public ProcessListResult List(int? limit = null)
+    public ProcessListResult List(int? limit = null, ConfiguredProject? project = null)
     {
         if (limit is <= 0)
         {
             throw new ProcessOperationException("invalid_request", "limit must be greater than zero.");
         }
 
+        var selectedProject = ResolveProject(project);
         var resultLimit = Math.Min(limit ?? _options.MaxListResults, _options.MaxListResults);
         lock (_gate)
         {
             var all = _managedProcesses.Values
+                .Where(process => string.Equals(process.ProjectKey, selectedProject.Key, StringComparison.Ordinal))
                 .OrderByDescending(process => process.StartedAt)
                 .Select(ToListEntry)
                 .ToArray();
@@ -299,12 +319,19 @@ public sealed class ProcessOperations : IHostedService
         List<Exception>? killErrors = null;
         foreach (var managedProcess in managedProcesses)
         {
-            if (!TryTerminate(managedProcess, TerminationReason.Shutdown) && IsRunning(managedProcess))
+            if (!await TryTerminateAsync(managedProcess, TerminationReason.Shutdown).ConfigureAwait(false))
             {
+                (killErrors ??= []).Add(new Win32Exception("A managed Docker process could not be stopped through the Docker Engine."));
                 var process = managedProcess.Process;
-                if (process is null || !HasExited(process))
+                if (process is not null && !HasExited(process))
                 {
-                    (killErrors ??= []).Add(new Win32Exception("A managed process could not be terminated."));
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
+                    {
+                    }
                 }
             }
         }
@@ -322,39 +349,85 @@ public sealed class ProcessOperations : IHostedService
         {
             throw new ProcessOperationException("shutdown_cleanup_failed", "One or more managed processes could not be terminated during server shutdown.");
         }
+
+        if (_docker is { Enabled: true })
+        {
+            await _docker.ClearSessionSettingsAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private ManagedProcess Launch(
+    public async Task<ContainerStatusResult> GetContainerStatusAsync(ConfiguredProject project, CancellationToken cancellationToken = default)
+    {
+        if (_docker is not { Enabled: true })
+        {
+            throw new ProcessOperationException("docker_mode_disabled", "container_status is available only when Docker process execution is enabled in server configuration.");
+        }
+
+        return await _docker.GetStatusAsync(project, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ContainerRestartResult> RestartContainerAsync(ConfiguredProject project, CancellationToken cancellationToken = default)
+    {
+        if (_docker is not { Enabled: true })
+        {
+            throw new ProcessOperationException("docker_mode_disabled", "container_restart is available only when Docker process execution is enabled in server configuration.");
+        }
+
+        using var projectLease = await _docker.EnterProjectAsync(project.Key, cancellationToken).ConfigureAwait(false);
+        ManagedProcess[] interrupted;
+        lock (_gate)
+        {
+            interrupted = _managedProcesses.Values
+                .Where(process => process.ProjectKey == project.Key && process.State == ManagedProcessState.Running)
+                .ToArray();
+        }
+
+        foreach (var managedProcess in interrupted)
+        {
+            await TryTerminateAsync(managedProcess, TerminationReason.ContainerRestart).ConfigureAwait(false);
+            if (managedProcess.Process is { } process && HasExited(process))
+            {
+                await managedProcess.Completion.ConfigureAwait(false);
+            }
+        }
+
+        var restarted = await _docker.RestartLockedAsync(project, cancellationToken).ConfigureAwait(false);
+        foreach (var managedProcess in interrupted)
+        {
+            lock (_gate)
+            {
+                if (managedProcess.State == ManagedProcessState.Running)
+                {
+                    managedProcess.TerminationReason = TerminationReason.ContainerRestart;
+                }
+            }
+
+            if (managedProcess.Process is { } process && !HasExited(process))
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
+                {
+                }
+            }
+        }
+
+        await Task.WhenAll(interrupted.Select(process => process.Completion)).ConfigureAwait(false);
+        return restarted;
+    }
+
+    private async Task<ManagedProcess> LaunchAsync(
+        ConfiguredProject project,
         string executable,
         IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment,
         string? workingDirectory)
     {
         ValidateRequest(executable, arguments, environment, workingDirectory);
-        var resolvedWorkingDirectory = ResolveWorkingDirectory(workingDirectory);
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executable,
-            WorkingDirectory = resolvedWorkingDirectory,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        if (environment is not null)
-        {
-            foreach (var (name, value) in environment)
-            {
-                startInfo.Environment[name] = value;
-            }
-        }
-
+        var resolvedWorkingDirectory = ResolveWorkingDirectory(project.Root, workingDirectory);
+        var processId = Guid.NewGuid().ToString("N");
         lock (_gate)
         {
             if (_stopping)
@@ -367,42 +440,120 @@ public sealed class ProcessOperations : IHostedService
             {
                 throw new ProcessOperationException("process_limit_reached", $"The server already manages the maximum of {_options.MaxConcurrentProcesses} concurrent processes.");
             }
+        }
 
-            var process = new Process { StartInfo = startInfo };
-            try
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executable,
+            WorkingDirectory = resolvedWorkingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        var dockerMode = _docker is { Enabled: true };
+        IDisposable? projectLease = null;
+        try
+        {
+            if (dockerMode)
             {
-                if (!process.Start())
+                projectLease = await _docker!.EnterProjectAsync(project.Key).ConfigureAwait(false);
+                startInfo = await _docker.CreateProcessStartInfoAsync(
+                    project,
+                    processId,
+                    executable,
+                    arguments,
+                    environment,
+                    GetContainerWorkingDirectory(project.Root, resolvedWorkingDirectory)).ConfigureAwait(false);
+            }
+            else
+            {
+                foreach (var argument in arguments)
                 {
-                    process.Dispose();
-                    return RegisterFailedLaunch();
+                    startInfo.ArgumentList.Add(argument);
+                }
+
+                if (environment is not null)
+                {
+                    foreach (var (name, value) in environment)
+                    {
+                        startInfo.Environment[name] = value;
+                    }
                 }
             }
-            catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
-            {
-                process.Dispose();
-                return RegisterFailedLaunch();
-            }
 
-            var managedProcess = new ManagedProcess(
-                Guid.NewGuid().ToString("N"),
-                process,
-                DateTimeOffset.UtcNow,
-                new OutputCapture(_options.MaxRetainedOutputBytes));
-            _managedProcesses.Add(managedProcess.Id, managedProcess);
-            managedProcess.StandardOutputDrain = DrainAsync(process.StandardOutput, "stdout", managedProcess);
-            managedProcess.StandardErrorDrain = DrainAsync(process.StandardError, "stderr", managedProcess);
-            managedProcess.DurationMonitor = MonitorDurationAsync(managedProcess);
-            managedProcess.Completion = CompleteAsync(managedProcess);
-            return managedProcess;
+            lock (_gate)
+            {
+                if (_stopping)
+                {
+                    throw new ProcessOperationException("server_stopping", "The server is stopping and cannot start another process.");
+                }
+
+                var activeCount = _managedProcesses.Values.Count(process => process.State == ManagedProcessState.Running);
+                if (activeCount >= _options.MaxConcurrentProcesses)
+                {
+                    throw new ProcessOperationException("process_limit_reached", $"The server already manages the maximum of {_options.MaxConcurrentProcesses} concurrent processes.");
+                }
+
+                var process = new Process { StartInfo = startInfo };
+                try
+                {
+                    if (!process.Start())
+                    {
+                        process.Dispose();
+                        if (dockerMode)
+                        {
+                            throw new ProcessOperationException("docker_unavailable", $"Docker CLI '{_docker!.CliPath}' did not start the project command.");
+                        }
+
+                        return RegisterFailedLaunch(project);
+                    }
+                }
+                catch (ProcessOperationException)
+                {
+                    throw;
+                }
+                catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
+                {
+                    process.Dispose();
+                    if (dockerMode)
+                    {
+                        throw new ProcessOperationException("docker_unavailable", $"Could not start Docker CLI '{_docker!.CliPath}': {exception.Message}");
+                    }
+
+                    return RegisterFailedLaunch(project);
+                }
+
+                var managedProcess = new ManagedProcess(
+                    processId,
+                    project,
+                    process,
+                    dockerMode,
+                    DateTimeOffset.UtcNow,
+                    new OutputCapture(_options.MaxRetainedOutputBytes));
+                _managedProcesses.Add(managedProcess.Id, managedProcess);
+                managedProcess.StandardOutputDrain = DrainAsync(process.StandardOutput, "stdout", managedProcess);
+                managedProcess.StandardErrorDrain = DrainAsync(process.StandardError, "stderr", managedProcess);
+                managedProcess.DurationMonitor = MonitorDurationAsync(managedProcess);
+                managedProcess.Completion = CompleteAsync(managedProcess);
+                return managedProcess;
+            }
+        }
+        finally
+        {
+            projectLease?.Dispose();
         }
     }
 
-    private ManagedProcess RegisterFailedLaunch()
+    private ManagedProcess RegisterFailedLaunch(ConfiguredProject project)
     {
         var now = DateTimeOffset.UtcNow;
         var managedProcess = new ManagedProcess(
             Guid.NewGuid().ToString("N"),
+            project,
             null,
+            isDocker: false,
             now,
             new OutputCapture(_options.MaxRetainedOutputBytes))
         {
@@ -477,8 +628,17 @@ public sealed class ProcessOperations : IHostedService
         {
             lock (_gate)
             {
-                managedProcess.State = ManagedProcessState.Failed;
-                managedProcess.FailureCode = "process_wait_failed";
+                if (managedProcess.TerminationReason is TerminationReason.Cancelled or TerminationReason.Shutdown or TerminationReason.ContainerRestart)
+                {
+                    managedProcess.State = ManagedProcessState.Cancelled;
+                    managedProcess.FailureCode = null;
+                }
+                else
+                {
+                    managedProcess.State = ManagedProcessState.Failed;
+                    managedProcess.FailureCode = "process_wait_failed";
+                }
+
                 managedProcess.CompletedAt = DateTimeOffset.UtcNow;
                 TrimCompletedMetadata();
             }
@@ -497,15 +657,16 @@ public sealed class ProcessOperations : IHostedService
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(_options.MaxDurationSeconds), managedProcess.DurationCancellation.Token).ConfigureAwait(false);
-            TryTerminate(managedProcess, TerminationReason.DurationLimit);
+            await TryTerminateAsync(managedProcess, TerminationReason.DurationLimit).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (managedProcess.DurationCancellation.IsCancellationRequested)
         {
         }
     }
 
-    private bool TryTerminate(ManagedProcess managedProcess, TerminationReason reason)
+    private async Task<bool> TryTerminateAsync(ManagedProcess managedProcess, TerminationReason reason)
     {
+        Process? process;
         lock (_gate)
         {
             if (managedProcess.State != ManagedProcessState.Running)
@@ -513,27 +674,78 @@ public sealed class ProcessOperations : IHostedService
                 return true;
             }
 
-            var process = managedProcess.Process;
+            process = managedProcess.Process;
             if (process is null)
             {
                 return false;
             }
 
-            try
+            if (HasExited(process))
             {
-                if (process.HasExited)
-                {
-                    return true;
-                }
-
-                process.Kill(entireProcessTree: true);
-                managedProcess.TerminationReason ??= reason;
                 return true;
             }
-            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
+        }
+
+        if (managedProcess.IsDocker)
+        {
+            if (_docker is null || !await _docker.TerminateProcessAsync(managedProcess.Project, managedProcess.Id).ConfigureAwait(false))
             {
-                return HasExited(process);
+                if (reason is TerminationReason.DurationLimit or TerminationReason.Shutdown)
+                {
+                    lock (_gate)
+                    {
+                        managedProcess.TerminationReason ??= reason;
+                    }
+
+                    try
+                    {
+                        if (!HasExited(process))
+                        {
+                            process.Kill(entireProcessTree: true);
+                        }
+                    }
+                    catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
+                    {
+                    }
+                }
+
+                return false;
             }
+        }
+
+        lock (_gate)
+        {
+            if (managedProcess.State != ManagedProcessState.Running)
+            {
+                return true;
+            }
+
+            managedProcess.TerminationReason ??= reason;
+        }
+
+        try
+        {
+            if (!HasExited(process))
+            {
+                if (managedProcess.IsDocker)
+                {
+                    var exited = process.WaitForExitAsync();
+                    if (await Task.WhenAny(exited, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false) != exited && !HasExited(process))
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                }
+                else
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+
+            return true;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException or Win32Exception or NotSupportedException)
+        {
+            return HasExited(process);
         }
     }
 
@@ -558,7 +770,7 @@ public sealed class ProcessOperations : IHostedService
         }
     }
 
-    private ManagedProcess GetManagedProcess(string processId)
+    private ManagedProcess GetManagedProcess(string processId, ConfiguredProject project)
     {
         if (string.IsNullOrWhiteSpace(processId))
         {
@@ -569,6 +781,13 @@ public sealed class ProcessOperations : IHostedService
         {
             if (_managedProcesses.TryGetValue(processId, out var managedProcess))
             {
+                if (!string.Equals(managedProcess.ProjectKey, project.Key, StringComparison.Ordinal))
+                {
+                    throw new ProcessOperationException(
+                        "process_not_found",
+                        $"Process '{processId}' is not available in project '{project.Alias ?? "single-root"}'. Select the project that started it with projectId.");
+                }
+
                 return managedProcess;
             }
         }
@@ -619,14 +838,14 @@ public sealed class ProcessOperations : IHostedService
         }
     }
 
-    private string ResolveWorkingDirectory(string? workingDirectory)
+    private static string ResolveWorkingDirectory(ServerRoot root, string? workingDirectory)
     {
         string path;
         try
         {
             path = workingDirectory is null
-                ? _root.Path
-                : Path.GetFullPath(workingDirectory, _root.Path);
+                ? root.Path
+                : Path.GetFullPath(workingDirectory, root.Path);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -638,8 +857,24 @@ public sealed class ProcessOperations : IHostedService
             throw new ProcessOperationException("working_directory_not_found", $"workingDirectory '{workingDirectory ?? "."}' does not identify an existing directory relative to the selected server root.");
         }
 
-        return path;
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     }
+
+    private static string GetContainerWorkingDirectory(ServerRoot root, string resolvedWorkingDirectory)
+    {
+        var relative = Path.GetRelativePath(root.Path, resolvedWorkingDirectory);
+        if (relative == ".")
+        {
+            return "/workspace";
+        }
+
+        return "/workspace/" + relative.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/');
+    }
+
+    private ConfiguredProject ResolveProject(ConfiguredProject? project) =>
+        project ?? _defaultProject ?? throw new ProcessOperationException(
+            "invalid_request",
+            "A selected project is required to run process operations.");
 
     private void TrimCompletedMetadata()
     {
@@ -813,13 +1048,17 @@ public sealed class ProcessOperations : IHostedService
     {
         Cancelled,
         DurationLimit,
-        Shutdown
+        Shutdown,
+        ContainerRestart
     }
 
-    private sealed class ManagedProcess(string id, Process? process, DateTimeOffset startedAt, OutputCapture output)
+    private sealed class ManagedProcess(string id, ConfiguredProject project, Process? process, bool isDocker, DateTimeOffset startedAt, OutputCapture output)
     {
         public string Id { get; } = id;
+        public ConfiguredProject Project { get; } = project;
+        public string ProjectKey { get; } = project.Key;
         public Process? Process { get; } = process;
+        public bool IsDocker { get; } = isDocker;
         public DateTimeOffset StartedAt { get; } = startedAt;
         public DateTimeOffset? CompletedAt { get; set; }
         public OutputCapture Output { get; } = output;

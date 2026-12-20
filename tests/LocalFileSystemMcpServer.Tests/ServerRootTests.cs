@@ -10,7 +10,7 @@ public sealed class ServerRootTests
     {
         var exception = Assert.Throws<ServerStartupException>(() => ServerOptions.Parse([]));
 
-        Assert.Contains("--root is required", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Specify either --root", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

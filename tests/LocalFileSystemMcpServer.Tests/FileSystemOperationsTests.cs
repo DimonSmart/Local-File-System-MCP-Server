@@ -720,7 +720,7 @@ public sealed class FileSystemOperationsTests
         const string patch = "diff --git \"a/patch-\\303\\251.txt\" \"b/patch-\\303\\251.txt\"\r\nindex 1111111..2222222 100644\r\n--- \"a/patch-\\303\\251.txt\"\r\n+++ \"b/patch-\\303\\251.txt\"\r\n@@ -1 +1 @@\r\n-first\r\n+FIRST\r\n@@ -4 +4 @@\r\n-fourth\r\n+FOURTH\r\n";
         await File.WriteAllTextAsync(path, original, new UTF8Encoding(false));
 
-        var result = await CreateOperations(directory.RootPath).ApplyPatchAsync("patch-é.txt", patch);
+        var result = Assert.Single(await CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
         var updated = await File.ReadAllTextAsync(path, new UTF8Encoding(false));
         var expected = "FIRST\r\nsecond\r\nthird\r\nFOURTH\r\nfifth\r\n";
 
@@ -736,7 +736,7 @@ public sealed class FileSystemOperationsTests
         using var directory = new TemporaryDirectory();
         Directory.CreateDirectory(System.IO.Path.Combine(directory.RootPath, "nested"));
         const string patch = "--- /dev/null\n+++ b/nested/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
-        var result = await CreateOperations(directory.RootPath).ApplyPatchAsync("nested/new.txt", patch);
+        var result = Assert.Single(await CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
         Assert.Equal("hello\nworld\n", await File.ReadAllTextAsync(System.IO.Path.Combine(directory.RootPath, "nested", "new.txt"), new UTF8Encoding(false)));
         Assert.Equal(1, result.HunksApplied);
         Assert.DoesNotContain("\"deleted\"", System.Text.Json.JsonSerializer.Serialize(result));
@@ -750,15 +750,14 @@ public sealed class FileSystemOperationsTests
         var operations = CreateOperations(directory.RootPath);
         var cases = new[]
         {
-            ("nested/missing.txt", "--- /dev/null\n+++ b/nested/missing.txt\n@@ -0,0 +1 @@\n+ok\n@@ -2 +2 @@\n-not-present\n+bad\n", "patch_not_applicable"),
-            ("absent/missing.txt", "--- /dev/null\n+++ b/absent/missing.txt\n@@ -0,0 +1 @@\n+ok\n", "path_not_found"),
-            ("nested/mismatch.txt", "--- /dev/null\n+++ b/nested/other.txt\n@@ -0,0 +1 @@\n+ok\n", "patch_path_mismatch"),
-            ("../outside.txt", "--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+bad\n", "path_outside_root")
+            ("--- /dev/null\n+++ b/nested/missing.txt\n@@ -0,0 +1 @@\n+ok\n@@ -2 +2 @@\n-not-present\n+bad\n", "patch_not_applicable"),
+            ("--- /dev/null\n+++ b/absent/missing.txt\n@@ -0,0 +1 @@\n+ok\n", "path_not_found"),
+            ("--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+bad\n", "path_outside_root")
         };
 
-        foreach (var (path, patch, expectedCode) in cases)
+        foreach (var (patch, expectedCode) in cases)
         {
-            var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(path, patch));
+            var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(patch));
             Assert.Equal(expectedCode, exception.Code);
         }
 
@@ -775,7 +774,7 @@ public sealed class FileSystemOperationsTests
         await File.WriteAllBytesAsync(path, original);
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => CreateOperations(directory.RootPath).ApplyPatchAsync(
-            "nested/existing.txt", "--- /dev/null\n+++ b/nested/existing.txt\n@@ -0,0 +1 @@\n+replace\n"));
+            "--- /dev/null\n+++ b/nested/existing.txt\n@@ -0,0 +1 @@\n+replace\n"));
 
         Assert.Equal("path_exists", exception.Code);
         Assert.Equal(original, await File.ReadAllBytesAsync(path));
@@ -787,17 +786,21 @@ public sealed class FileSystemOperationsTests
         using var directory = new TemporaryDirectory();
         var path = System.IO.Path.Combine(directory.RootPath, "patch.txt");
         const string original = "first\nsecond\nthird\n";
-        const string patch = "--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-first\n+FIRST\n@@ -3 +3 @@\n-not-third\n+THIRD\n";
+        const string patch = "--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-first\n+FIRST\n--- a/later.txt\n+++ b/later.txt\n@@ -1 +1 @@\n-not-later\n+LATER\n";
         var originalBytes = new UTF8Encoding(false).GetBytes(original);
         await File.WriteAllBytesAsync(path, originalBytes);
+        var laterPath = System.IO.Path.Combine(directory.RootPath, "later.txt");
+        var laterBytes = new UTF8Encoding(false).GetBytes("later\n");
+        await File.WriteAllBytesAsync(laterPath, laterBytes);
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(
-            () => CreateOperations(directory.RootPath).ApplyPatchAsync("patch.txt", patch));
+            () => CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
 
         Assert.Equal("patch_not_applicable", exception.Code);
-        Assert.Contains("patch.txt", exception.Message, StringComparison.Ordinal);
-        Assert.Contains("-not-third", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("later.txt", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("-not-later", exception.Message, StringComparison.Ordinal);
         Assert.Equal(originalBytes, await File.ReadAllBytesAsync(path));
+        Assert.Equal(laterBytes, await File.ReadAllBytesAsync(laterPath));
     }
 
     [Fact]
@@ -810,13 +813,13 @@ public sealed class FileSystemOperationsTests
         await File.WriteAllBytesAsync(path, bytes);
         var cases = new[]
         {
-            ("--- a/other.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-first\n-second\n-third\n", "patch_path_mismatch"),
+            ("--- a/other.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-first\n-second\n-third\n", "path_not_found"),
             ("--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-not-first\n", "patch_not_applicable"),
             ("--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-first\n", "partial_deletion")
         };
         foreach (var (patch, code) in cases)
         {
-            var error = await Assert.ThrowsAsync<FileSystemOperationException>(() => CreateOperations(directory.RootPath).ApplyPatchAsync("delete.txt", patch));
+            var error = await Assert.ThrowsAsync<FileSystemOperationException>(() => CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
             Assert.Equal(code, error.Code);
             Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
         }
@@ -832,7 +835,7 @@ public sealed class FileSystemOperationsTests
         const string patch = "--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-ok\n";
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() =>
-            CreateOperations(directory.RootPath).ApplyPatchAsync("delete.txt", patch));
+            CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
 
         Assert.Equal("not_utf8_text", exception.Code);
         Assert.Equal(originalBytes, await File.ReadAllBytesAsync(path));
@@ -849,7 +852,7 @@ public sealed class FileSystemOperationsTests
         await File.WriteAllBytesAsync(path, originalBytes);
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(
-            () => CreateOperations(directory.RootPath).ApplyPatchAsync("patch.txt", patch));
+            () => CreateOperations(directory.RootPath).ApplyPatchAsync(patch));
 
         Assert.Equal("invalid_patch", exception.Code);
         Assert.Contains("patch.txt", exception.Message, StringComparison.Ordinal);
@@ -858,39 +861,44 @@ public sealed class FileSystemOperationsTests
     }
 
     [Fact]
-    public async Task ApplyPatchDeletesWholeFileAndRejectsMultiFilePatchesWithoutWriting()
+    public async Task ApplyPatchAppliesMixedMultiFileChangesAndReturnsEachFileResult()
     {
         using var directory = new TemporaryDirectory();
-        var path = System.IO.Path.Combine(directory.RootPath, "patch.txt");
-        const string original = "first\n";
-        var originalBytes = new UTF8Encoding(false).GetBytes(original);
-        await File.WriteAllBytesAsync(path, originalBytes);
-        var operations = CreateOperations(directory.RootPath);
-        var patches = new[]
-        {
-            "--- a/patch.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-first\n",
-            "diff --git a/patch.txt b/patch.txt\n--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-first\n+changed\ndiff --git a/other.txt b/other.txt\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-other\n+new\n"
-        };
+        Directory.CreateDirectory(System.IO.Path.Combine(directory.RootPath, "nested"));
+        var editPath = System.IO.Path.Combine(directory.RootPath, "edit.txt");
+        var deletePath = System.IO.Path.Combine(directory.RootPath, "delete.txt");
+        await File.WriteAllTextAsync(editPath, "first\nkeep\n", new UTF8Encoding(false));
+        await File.WriteAllTextAsync(deletePath, "remove me\n", new UTF8Encoding(false));
+        const string patch = "diff --git a/edit.txt b/edit.txt\nindex 1111111..2222222 100644\n--- a/edit.txt\n+++ b/edit.txt\n@@ -1 +1 @@\n-first\n+FIRST\n--- /dev/null\n+++ b/nested/new.txt\n@@ -0,0 +1 @@\n+created\n--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove me\n";
 
-        foreach (var patch in patches)
-        {
-            if (patch.Contains("+++ /dev/null", StringComparison.Ordinal))
-            {
-                var result = await operations.ApplyPatchAsync("patch.txt", patch);
-                Assert.True(result.Deleted);
-                Assert.Equal("patch.txt", result.Path);
-                Assert.Equal(1, result.HunksApplied);
-                Assert.False(File.Exists(path));
-                await File.WriteAllBytesAsync(path, originalBytes);
-            }
-            else
-            {
-                var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync("patch.txt", patch));
-                Assert.Equal("unsupported_patch", exception.Code);
-                Assert.Contains("patch.txt", exception.Message, StringComparison.Ordinal);
-                Assert.Equal(originalBytes, await File.ReadAllBytesAsync(path));
-            }
-        }
+        var results = await CreateOperations(directory.RootPath).ApplyPatchAsync(patch);
+
+        Assert.Collection(results,
+            result => { Assert.Equal("edit.txt", result.Path); Assert.Equal(1, result.HunksApplied); Assert.Null(result.Deleted); },
+            result => { Assert.Equal("nested/new.txt", result.Path); Assert.Equal(1, result.HunksApplied); Assert.Null(result.Deleted); },
+            result => { Assert.Equal("delete.txt", result.Path); Assert.Equal(1, result.HunksApplied); Assert.True(result.Deleted); });
+        Assert.Equal("FIRST\nkeep\n", await File.ReadAllTextAsync(editPath, new UTF8Encoding(false)));
+        Assert.Equal("created\n", await File.ReadAllTextAsync(System.IO.Path.Combine(directory.RootPath, "nested", "new.txt"), new UTF8Encoding(false)));
+        Assert.False(File.Exists(deletePath));
+    }
+
+    [Fact]
+    public async Task ApplyPatchCreatesAndDeletesEmptyFilesFromHeaderOnlySections()
+    {
+        using var directory = new TemporaryDirectory();
+        var existingEmptyPath = Path.Combine(directory.RootPath, "existing-empty.txt");
+        await File.WriteAllBytesAsync(existingEmptyPath, []);
+        const string patch = "--- /dev/null\n+++ b/new-empty.txt\n--- a/existing-empty.txt\n+++ /dev/null\n";
+
+        var results = await CreateOperations(directory.RootPath).ApplyPatchAsync(patch);
+
+        Assert.Equal(2, results.Count);
+        Assert.Equal("new-empty.txt", results[0].Path);
+        Assert.Equal(0, results[0].HunksApplied);
+        Assert.Equal(0, new FileInfo(Path.Combine(directory.RootPath, "new-empty.txt")).Length);
+        Assert.Equal("existing-empty.txt", results[1].Path);
+        Assert.True(results[1].Deleted);
+        Assert.False(File.Exists(existingEmptyPath));
     }
 
     [Fact]
@@ -901,19 +909,19 @@ public sealed class FileSystemOperationsTests
         var outsidePath = System.IO.Path.Combine(outside, "secret.txt");
         var insidePath = System.IO.Path.Combine(directory.RootPath, "inside.txt");
         const string original = "secret\n";
-        const string patch = "--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n";
         await File.WriteAllTextAsync(outsidePath, original, new UTF8Encoding(false));
         await File.WriteAllTextAsync(insidePath, "inside\n", new UTF8Encoding(false));
         var operations = CreateOperations(directory.RootPath);
 
-        var absolute = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(outsidePath, patch));
-        var traversal = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync("../outside/secret.txt", patch));
-        var headerTraversal = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync("inside.txt", "--- a/../outside/secret.txt\n+++ b/../outside/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
+        var absolute = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync($"--- {outsidePath}\n+++ {outsidePath}\n@@ -1 +1 @@\n-secret\n+changed\n"));
+        var traversal = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync("--- a/../outside/secret.txt\n+++ b/../outside/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
+        var laterEscapePatch = "--- a/inside.txt\n+++ b/inside.txt\n@@ -1 +1 @@\n-inside\n+changed\n--- a/../outside/secret.txt\n+++ b/../outside/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n";
+        var laterEscape = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(laterEscapePatch));
 
         Assert.Equal("invalid_path", absolute.Code);
         Assert.Contains(outsidePath, absolute.Message, StringComparison.Ordinal);
         Assert.Equal("path_outside_root", traversal.Code);
-        Assert.Equal("path_outside_root", headerTraversal.Code);
+        Assert.Equal("path_outside_root", laterEscape.Code);
         Assert.Equal(original, await File.ReadAllTextAsync(outsidePath, new UTF8Encoding(false)));
         Assert.Equal("inside\n", await File.ReadAllTextAsync(insidePath, new UTF8Encoding(false)));
     }
@@ -929,7 +937,7 @@ public sealed class FileSystemOperationsTests
         Directory.CreateSymbolicLink(System.IO.Path.Combine(directory.RootPath, "outside-link"), outside);
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(
-            () => CreateOperations(directory.RootPath).ApplyPatchAsync("outside-link/secret.txt", "--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
+            () => CreateOperations(directory.RootPath).ApplyPatchAsync("--- a/outside-link/secret.txt\n+++ b/outside-link/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
 
         Assert.Equal("path_outside_root", exception.Code);
         Assert.Contains("outside-link/secret.txt", exception.Message, StringComparison.Ordinal);
@@ -944,7 +952,7 @@ public sealed class FileSystemOperationsTests
         Directory.CreateSymbolicLink(System.IO.Path.Combine(directory.RootPath, "outside-link"), outside);
 
         var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => CreateOperations(directory.RootPath).ApplyPatchAsync(
-            "outside-link/new.txt", "--- /dev/null\n+++ b/outside-link/new.txt\n@@ -0,0 +1 @@\n+escaped\n"));
+            "--- /dev/null\n+++ b/outside-link/new.txt\n@@ -0,0 +1 @@\n+escaped\n"));
 
         Assert.Equal("path_outside_root", exception.Code);
         Assert.False(File.Exists(System.IO.Path.Combine(outside, "new.txt")));
@@ -979,7 +987,7 @@ public sealed class FileSystemOperationsTests
         try
         {
             var exception = await Assert.ThrowsAsync<FileSystemOperationException>(
-                () => CreateOperations(directory.RootPath).ApplyPatchAsync("outside-junction/secret.txt", "--- a/secret.txt\n+++ b/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
+                () => CreateOperations(directory.RootPath).ApplyPatchAsync("--- a/outside-junction/secret.txt\n+++ b/outside-junction/secret.txt\n@@ -1 +1 @@\n-secret\n+changed\n"));
 
             Assert.Equal("path_outside_root", exception.Code);
             Assert.Equal(original, await File.ReadAllTextAsync(outsidePath, new UTF8Encoding(false)));
@@ -1019,7 +1027,7 @@ public sealed class FileSystemOperationsTests
         try
         {
             var exception = await Assert.ThrowsAsync<FileSystemOperationException>(() => CreateOperations(directory.RootPath).ApplyPatchAsync(
-                "outside-junction/new.txt", "--- /dev/null\n+++ b/outside-junction/new.txt\n@@ -0,0 +1 @@\n+escaped\n"));
+                "--- /dev/null\n+++ b/outside-junction/new.txt\n@@ -0,0 +1 @@\n+escaped\n"));
 
             Assert.Equal("path_outside_root", exception.Code);
             Assert.False(File.Exists(System.IO.Path.Combine(outside, "new.txt")));
@@ -1031,6 +1039,38 @@ public sealed class FileSystemOperationsTests
                 Directory.Delete(junction);
             }
         }
+    }
+
+    [Fact]
+    public async Task ProtectsGitConfigFromDirectAndParentFilesystemMutations()
+    {
+        using var directory = new TemporaryDirectory();
+        var gitDirectory = Path.Combine(directory.RootPath, ".git");
+        Directory.CreateDirectory(gitDirectory);
+        var gitConfig = Path.Combine(gitDirectory, "config");
+        await File.WriteAllTextAsync(gitConfig, "[remote \"origin\"]\nurl = https://example.test/repo.git\n");
+        await File.WriteAllTextAsync(Path.Combine(directory.RootPath, "safe.txt"), "safe\n");
+        var operations = new FileSystemOperations(
+            new RootedPathResolver(ServerRoot.Resolve(directory.RootPath)),
+            new ProtectedGitConfigGuard(directory.RootPath));
+
+        var directWrite = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.WriteAsync(".git/config", "changed"));
+        var directEdit = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.EditAsync(".git/config", [new("origin", "changed")]));
+        var directPatch = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(
+            "--- a/.git/config\n+++ b/.git/config\n@@ -1,2 +1,2 @@\n-[remote \"origin\"]\n+[remote \"changed\"]\n url = https://example.test/repo.git\n"));
+        const string multiFilePatch = "--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+changed\n--- a/.git/config\n+++ b/.git/config\n@@ -1,2 +1,2 @@\n-[remote \"origin\"]\n+[remote \"changed\"]\n url = https://example.test/repo.git\n";
+        var multiFilePatchError = await Assert.ThrowsAsync<FileSystemOperationException>(() => operations.ApplyPatchAsync(multiFilePatch));
+        var directDelete = Assert.Throws<FileSystemOperationException>(() => operations.Delete(".git/config"));
+        var parentDelete = Assert.Throws<FileSystemOperationException>(() => operations.Delete(".git", recursive: true));
+        var parentMove = Assert.Throws<FileSystemOperationException>(() => operations.Move(".git", "git-backup"));
+        var parentCreate = Assert.Throws<FileSystemOperationException>(() => operations.CreateDirectory(".git"));
+
+        Assert.All([directWrite, directEdit, directPatch, multiFilePatchError], error => Assert.Equal("git_config_protected", error.Code));
+        Assert.Equal("safe\n", await File.ReadAllTextAsync(Path.Combine(directory.RootPath, "safe.txt")));
+        Assert.All([directDelete, parentDelete, parentMove, parentCreate], error => Assert.Equal("git_config_protected", error.Code));
+        Assert.Contains("example.test", await File.ReadAllTextAsync(gitConfig), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(directory.RootPath, "safe.txt")));
+        Assert.False(Directory.Exists(Path.Combine(directory.RootPath, "git-backup")));
     }
 
     private static FileSystemOperations CreateOperations(string rootPath)

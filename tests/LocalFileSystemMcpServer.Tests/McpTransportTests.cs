@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using LocalFileSystemMcpServer.FileSystem;
+using LocalFileSystemMcpServer.Projects;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +13,201 @@ namespace LocalFileSystemMcpServer.Tests;
 
 public sealed class McpTransportTests
 {
+    [Fact]
+    public async Task GitPushIsDiscoverableAndUsesPerCallProjectGating()
+    {
+        using var directory = new TemporaryDirectory();
+        Directory.CreateDirectory(Path.Combine(directory.RootPath, "Alpha"));
+        var catalogPath = Path.Combine(directory.RootPath, "projects.json");
+        File.WriteAllText(catalogPath, """
+        {
+          "projects": [ { "path": "./Alpha", "gitPushEnabled": false } ]
+        }
+        """);
+        await using var app = Program.BuildHttpApplication(ProjectCatalog.Load(catalogPath), port: 0);
+        await app.StartAsync();
+        var address = Assert.Single(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+        await using var transport = new HttpClientTransport(new HttpClientTransportOptions
+        {
+            Endpoint = new Uri($"{address}/mcp"),
+            TransportMode = HttpTransportMode.StreamableHttp
+        });
+        await using var client = await McpClient.CreateAsync(transport);
+
+        var tool = Assert.Single(await client.ListToolsAsync(), item => item.Name == "git_push");
+        Assert.Contains("gitPushEnabled", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("HTTPS origin", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("non-interactive", tool.Description, StringComparison.Ordinal);
+
+        var missingProject = await client.CallToolAsync("git_push", new Dictionary<string, object?>());
+        using var missingProjectBody = JsonDocument.Parse(Assert.Single(missingProject.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(missingProject.IsError);
+        Assert.Equal("project_id_required", missingProjectBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        var disabled = await client.CallToolAsync("git_push", new Dictionary<string, object?> { ["projectId"] = "Alpha" });
+        using var disabledBody = JsonDocument.Parse(Assert.Single(disabled.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(disabled.IsError);
+        Assert.Equal("git_push_disabled", disabledBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+        await app.StopAsync();
+    }
+
+    [Fact]
+    public async Task DockerContainerOperationsAreDiscoveredAndRequireDockerMode()
+    {
+        using var directory = new TemporaryDirectory();
+        await using var app = Program.BuildHttpApplication(ServerRoot.Resolve(directory.RootPath), port: 0);
+        await app.StartAsync();
+        var address = Assert.Single(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+        await using var transport = new HttpClientTransport(new HttpClientTransportOptions
+        {
+            Endpoint = new Uri($"{address}/mcp"),
+            TransportMode = HttpTransportMode.StreamableHttp
+        });
+        await using var client = await McpClient.CreateAsync(transport);
+
+        var tools = await client.ListToolsAsync();
+        var statusTool = Assert.Single(tools, tool => tool.Name == "container_status");
+        var restartTool = Assert.Single(tools, tool => tool.Name == "container_restart");
+        Assert.Contains("never creates", statusTool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("preserving its files", restartTool.Description, StringComparison.OrdinalIgnoreCase);
+
+        var result = await client.CallToolAsync("container_status", new Dictionary<string, object?>());
+        using var body = JsonDocument.Parse(Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(result.IsError);
+        Assert.Equal("docker_mode_disabled", body.RootElement.GetProperty("error").GetProperty("code").GetString());
+        await app.StopAsync();
+    }
+
+    [Fact]
+    public async Task CatalogToolsSelectProjectsPerCallAndScopeProcessIds()
+    {
+        using var directory = new TemporaryDirectory();
+        var firstRoot = Directory.CreateDirectory(Path.Combine(directory.RootPath, "First")).FullName;
+        var secondRoot = Directory.CreateDirectory(Path.Combine(directory.RootPath, "Second")).FullName;
+        File.WriteAllText(Path.Combine(firstRoot, "value.txt"), "first project\n");
+        File.WriteAllText(Path.Combine(secondRoot, "value.txt"), "second project\n");
+        File.WriteAllText(Path.Combine(firstRoot, "search.txt"), "first marker");
+        File.WriteAllText(Path.Combine(secondRoot, "search.txt"), "second marker");
+        var catalogPath = Path.Combine(directory.RootPath, "projects.json");
+        File.WriteAllText(catalogPath, """
+        {
+          "projects": [
+            { "path": "./First" },
+            { "path": "./Second", "alias": "second" }
+          ]
+        }
+        """);
+        await using var app = Program.BuildHttpApplication(ProjectCatalog.Load(catalogPath), port: 0);
+        await app.StartAsync();
+        var address = Assert.Single(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+        await using var transport = new HttpClientTransport(new HttpClientTransportOptions
+        {
+            Endpoint = new Uri($"{address}/mcp"),
+            TransportMode = HttpTransportMode.StreamableHttp
+        });
+        await using var client = await McpClient.CreateAsync(transport);
+
+        var projects = await client.CallToolAsync("list_projects", new Dictionary<string, object?>());
+        using var projectList = JsonDocument.Parse(Assert.Single(projects.Content.OfType<TextContentBlock>()).Text);
+        var listedProjects = projectList.RootElement.GetProperty("projects");
+        Assert.Equal("First", listedProjects[0].GetProperty("projectId").GetString());
+        Assert.Equal("second", listedProjects[1].GetProperty("projectId").GetString());
+        Assert.False(listedProjects[0].TryGetProperty("sharedRootWith", out _));
+        Assert.False(listedProjects[1].TryGetProperty("sharedRootWith", out _));
+
+        var missingProject = await client.CallToolAsync("fs_read", new Dictionary<string, object?> { ["path"] = "value.txt" });
+        using var missingProjectBody = JsonDocument.Parse(Assert.Single(missingProject.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(missingProject.IsError);
+        Assert.Equal("project_id_required", missingProjectBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        var missingSearchProject = await client.CallToolAsync("fs_search", new Dictionary<string, object?> { ["query"] = "marker" });
+        using var missingSearchBody = JsonDocument.Parse(Assert.Single(missingSearchProject.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(missingSearchProject.IsError);
+        Assert.Equal("project_id_required", missingSearchBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        var missingPatchProject = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
+        {
+            ["patch"] = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n"
+        });
+        using var missingPatchBody = JsonDocument.Parse(Assert.Single(missingPatchProject.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(missingPatchProject.IsError);
+        Assert.Equal("project_id_required", missingPatchBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        foreach (var (projectId, expectedContent) in new[] { ("First", "first project\n"), ("second", "second project\n") })
+        {
+            var read = await client.CallToolAsync("fs_read", new Dictionary<string, object?>
+            {
+                ["path"] = "value.txt",
+                ["projectId"] = projectId
+            });
+            using var readBody = JsonDocument.Parse(Assert.Single(read.Content.OfType<TextContentBlock>()).Text);
+            Assert.NotEqual(true, read.IsError);
+            Assert.Equal(expectedContent, readBody.RootElement.GetProperty("content").GetString());
+        }
+
+        var selectedPatch = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
+        {
+            ["patch"] = "--- a/value.txt\n+++ b/value.txt\n@@ -1 +1 @@\n-second project\n+patched second project\n",
+            ["projectId"] = "second"
+        });
+        using var selectedPatchBody = JsonDocument.Parse(Assert.Single(selectedPatch.Content.OfType<TextContentBlock>()).Text);
+        Assert.NotEqual(true, selectedPatch.IsError);
+        Assert.Equal("value.txt", selectedPatchBody.RootElement[0].GetProperty("path").GetString());
+        Assert.Equal("first project\n", File.ReadAllText(Path.Combine(firstRoot, "value.txt")));
+        Assert.Equal("patched second project\n", File.ReadAllText(Path.Combine(secondRoot, "value.txt")));
+
+        var search = await client.CallToolAsync("fs_search", new Dictionary<string, object?>
+        {
+            ["query"] = "second marker",
+            ["projectId"] = "second"
+        });
+        using var searchBody = JsonDocument.Parse(Assert.Single(search.Content.OfType<TextContentBlock>()).Text);
+        Assert.NotEqual(true, search.IsError);
+        Assert.Equal("search.txt", searchBody.RootElement.GetProperty("matches")[0].GetProperty("path").GetString());
+
+        var (executable, arguments) = ProcessTestCommand.Create(directory, OperatingSystem.IsWindows()
+            ? "Start-Sleep -Seconds 5"
+            : "sleep 5");
+        var started = await client.CallToolAsync("process_start", new Dictionary<string, object?>
+        {
+            ["executable"] = executable,
+            ["arguments"] = arguments,
+            ["projectId"] = "First"
+        });
+        using var startedBody = JsonDocument.Parse(Assert.Single(started.Content.OfType<TextContentBlock>()).Text);
+        var processId = startedBody.RootElement.GetProperty("processId").GetString()!;
+
+        var crossProjectStatus = await client.CallToolAsync("process_status", new Dictionary<string, object?>
+        {
+            ["processId"] = processId,
+            ["projectId"] = "second"
+        });
+        using var crossProjectBody = JsonDocument.Parse(Assert.Single(crossProjectStatus.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(crossProjectStatus.IsError);
+        Assert.Equal("process_not_found", crossProjectBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        var crossProjectList = await client.CallToolAsync("process_list", new Dictionary<string, object?> { ["projectId"] = "second" });
+        using var crossProjectListBody = JsonDocument.Parse(Assert.Single(crossProjectList.Content.OfType<TextContentBlock>()).Text);
+        Assert.NotEqual(true, crossProjectList.IsError);
+        Assert.Empty(crossProjectListBody.RootElement.GetProperty("processes").EnumerateArray());
+
+        var crossProjectCancel = await client.CallToolAsync("process_cancel", new Dictionary<string, object?>
+        {
+            ["processId"] = processId,
+            ["projectId"] = "second"
+        });
+        using var crossProjectCancelBody = JsonDocument.Parse(Assert.Single(crossProjectCancel.Content.OfType<TextContentBlock>()).Text);
+        Assert.True(crossProjectCancel.IsError);
+        Assert.Equal("process_not_found", crossProjectCancelBody.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+        var cancelled = await client.CallToolAsync("process_cancel", new Dictionary<string, object?>
+        {
+            ["processId"] = processId,
+            ["projectId"] = "First"
+        });
+        Assert.NotEqual(true, cancelled.IsError);
+    }
+
     [Fact]
     public async Task FsEditIsDiscoverableAndInvokesOverStreamableHttp()
     {
@@ -59,38 +255,37 @@ public sealed class McpTransportTests
 
         var tool = Assert.Single(await client.ListToolsAsync(), item => item.Name == "fs_apply_patch");
         Assert.Contains("unified diff", tool.Description, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("multi-file", tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("multiple file sections", tool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\"path\"", JsonSerializer.Serialize(tool.ProtocolTool.InputSchema), StringComparison.Ordinal);
         const string patch = "--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-first\n+FIRST\n@@ -4 +4 @@\n-fourth\n+FOURTH\n";
         var result = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "patch.txt",
             ["patch"] = patch
         });
         using var response = JsonDocument.Parse(Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
         var expected = "FIRST\nsecond\nthird\nFOURTH\n";
 
         Assert.NotEqual(true, result.IsError);
-        Assert.Equal("patch.txt", response.RootElement.GetProperty("path").GetString());
-        Assert.Equal(2, response.RootElement.GetProperty("hunksApplied").GetInt32());
-        Assert.False(response.RootElement.TryGetProperty("content", out _));
+        Assert.Equal(JsonValueKind.Array, response.RootElement.ValueKind);
+        Assert.Equal("patch.txt", response.RootElement[0].GetProperty("path").GetString());
+        Assert.Equal(2, response.RootElement[0].GetProperty("hunksApplied").GetInt32());
+        Assert.False(response.RootElement[0].TryGetProperty("content", out _));
         Assert.Equal(expected, File.ReadAllText(System.IO.Path.Combine(directory.RootPath, "patch.txt"), new UTF8Encoding(false)));
 
         File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "delete.txt"), "remove me\n", new UTF8Encoding(false));
         var deletion = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "delete.txt",
             ["patch"] = "--- a/delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove me\n"
         });
         using var deleted = JsonDocument.Parse(Assert.Single(deletion.Content.OfType<TextContentBlock>()).Text);
         Assert.NotEqual(true, deletion.IsError);
-        Assert.True(deleted.RootElement.GetProperty("deleted").GetBoolean());
-        Assert.False(deleted.RootElement.TryGetProperty("sha256", out _));
+        Assert.True(deleted.RootElement[0].GetProperty("deleted").GetBoolean());
+        Assert.False(deleted.RootElement[0].TryGetProperty("sha256", out _));
         Assert.False(File.Exists(System.IO.Path.Combine(directory.RootPath, "delete.txt")));
 
         File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "keep.txt"), "keep\n", new UTF8Encoding(false));
         var failedDeletion = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "keep.txt",
             ["patch"] = "--- a/keep.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-wrong\n"
         });
         Assert.True(failedDeletion.IsError);
@@ -98,17 +293,15 @@ public sealed class McpTransportTests
 
         var creation = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "created.txt",
             ["patch"] = "--- /dev/null\n+++ b/created.txt\n@@ -0,0 +1,2 @@\n+hello\n+new file\n"
         });
         using var created = JsonDocument.Parse(Assert.Single(creation.Content.OfType<TextContentBlock>()).Text);
         Assert.NotEqual(true, creation.IsError);
-        Assert.Equal("created.txt", created.RootElement.GetProperty("path").GetString());
+        Assert.Equal("created.txt", created.RootElement[0].GetProperty("path").GetString());
         Assert.Equal("hello\nnew file\n", File.ReadAllText(System.IO.Path.Combine(directory.RootPath, "created.txt"), new UTF8Encoding(false)));
 
         var invalid = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "patch.txt",
             ["patch"] = "--- a/patch.txt\n+++ b/patch.txt\n@@ -2 +2 @@\n-not-second\n+changed\n"
         });
         using var error = JsonDocument.Parse(Assert.Single(invalid.Content.OfType<TextContentBlock>()).Text);
@@ -680,14 +873,12 @@ public sealed class McpTransportTests
         File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "patch.txt"), "before\nafter\n");
         var patchResult = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "patch.txt",
             ["patch"] = "--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-before\n+changed\n"
         });
         Assert.NotEqual(true, patchResult.IsError);
         Assert.Equal("changed\nafter\n", File.ReadAllText(System.IO.Path.Combine(directory.RootPath, "patch.txt")));
         var createResult = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "new.txt",
             ["patch"] = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+created over stdio\n"
         });
         Assert.NotEqual(true, createResult.IsError);
@@ -695,13 +886,12 @@ public sealed class McpTransportTests
         File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "stdio-delete.txt"), "gone\n", new UTF8Encoding(false));
         var deleteResult = await client.CallToolAsync("fs_apply_patch", new Dictionary<string, object?>
         {
-            ["path"] = "stdio-delete.txt",
             ["patch"] = "--- a/stdio-delete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
         });
         using var deleteResponse = JsonDocument.Parse(Assert.Single(deleteResult.Content.OfType<TextContentBlock>()).Text);
         Assert.NotEqual(true, deleteResult.IsError);
-        Assert.True(deleteResponse.RootElement.GetProperty("deleted").GetBoolean());
-        Assert.False(deleteResponse.RootElement.TryGetProperty("sha256", out _));
+        Assert.True(deleteResponse.RootElement[0].GetProperty("deleted").GetBoolean());
+        Assert.False(deleteResponse.RootElement[0].TryGetProperty("sha256", out _));
     }
 
     [Fact]
@@ -1003,7 +1193,7 @@ public sealed class McpTransportTests
     public async Task FsSearchIsDiscoverableAndReturnsMatchingLinesOverStreamableHttp()
     {
         using var directory = new TemporaryDirectory();
-        File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "note.txt"), "alpha\nFind me\n");
+        File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "note.txt"), "alpha\nFind me\nnearby Find me\nomega\n");
         await using var app = Program.BuildHttpApplication(ServerRoot.Resolve(directory.RootPath), port: 0);
         await app.StartAsync();
         var server = app.Services.GetRequiredService<IServer>();
@@ -1011,13 +1201,22 @@ public sealed class McpTransportTests
         await using var transport = new HttpClientTransport(new HttpClientTransportOptions { Endpoint = new Uri($"{address}/mcp"), TransportMode = HttpTransportMode.StreamableHttp });
         await using var client = await McpClient.CreateAsync(transport);
         var tool = Assert.Single(await client.ListToolsAsync(), item => item.Name == "fs_search");
-        Assert.Contains("regular expression", tool.Description, StringComparison.OrdinalIgnoreCase);
-        var result = await client.CallToolAsync("fs_search", new Dictionary<string, object?> { ["query"] = "^Find me$", ["useRegex"] = true, ["caseSensitive"] = true, ["resultLimit"] = 1 });
+        Assert.Contains("contextBefore", tool.Description, StringComparison.OrdinalIgnoreCase);
+        var result = await client.CallToolAsync("fs_search", new Dictionary<string, object?> { ["query"] = "Find me", ["caseSensitive"] = true, ["resultLimit"] = 1, ["contextBefore"] = 1, ["contextAfter"] = 1 });
         using var response = JsonDocument.Parse(Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
         Assert.NotEqual(true, result.IsError);
         Assert.Equal("note.txt", response.RootElement.GetProperty("matches")[0].GetProperty("path").GetString());
         Assert.Equal(2, response.RootElement.GetProperty("matches")[0].GetProperty("lineNumber").GetInt32());
-        Assert.False(response.RootElement.GetProperty("truncated").GetBoolean());
+        var hit = response.RootElement.GetProperty("matches")[0];
+        Assert.Equal("Find me", hit.GetProperty("text").GetString());
+        Assert.Equal(1, hit.GetProperty("contextBefore").GetArrayLength());
+        Assert.Equal(3, hit.GetProperty("contextAfter")[0].GetProperty("lineNumber").GetInt32());
+        Assert.True(response.RootElement.GetProperty("truncated").GetBoolean());
+        var noContext = await client.CallToolAsync("fs_search", new Dictionary<string, object?> { ["query"] = "Find me", ["resultLimit"] = 2 });
+        using var zeroContextResponse = JsonDocument.Parse(Assert.Single(noContext.Content.OfType<TextContentBlock>()).Text);
+        var zeroContextHit = zeroContextResponse.RootElement.GetProperty("matches")[0];
+        Assert.Equal(0, zeroContextHit.GetProperty("contextBefore").GetArrayLength());
+        Assert.Equal(0, zeroContextHit.GetProperty("contextAfter").GetArrayLength());
     }
 
     [Fact]
