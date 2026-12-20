@@ -89,6 +89,7 @@ public sealed class DockerContainerManager : IHostedService
     private const string ProjectRootLabel = "localfilesystemmcp.project-root";
     private const string ContainerMount = "/workspace";
     private const string RuntimeRoot = "/run/localfs-mcp";
+    private const string RuntimeTmpfsOptions = "rw,nosuid,nodev,size=16m,mode=1777";
     private const string UserSecretsHome = RuntimeRoot + "/userhome";
     private const string UserSecretsSubPath = ".microsoft/usersecrets";
     private const string KeepAliveCommand = "while :; do sleep 3600; done";
@@ -461,7 +462,7 @@ public sealed class DockerContainerManager : IHostedService
             "--label", $"{ProjectKeyLabel}={project.Key}",
             "--label", $"{ProjectRootLabel}={root}",
             "--mount", $"type=bind,source={root},target={ContainerMount}",
-            "--tmpfs", $"{RuntimeRoot}:rw,nosuid,nodev,size=16m,mode=1777",
+            "--tmpfs", $"{RuntimeRoot}:{RuntimeTmpfsOptions}",
             "--workdir", ContainerMount,
             "--entrypoint", "sh"
         };
@@ -576,12 +577,20 @@ public sealed class DockerContainerManager : IHostedService
         var expectedImage = GetImage(project);
         var expectedMemory = GetMemoryBytes(project) ?? 0;
         var protectedConfig = _catalog.IsGitConfigProtected(project.Root);
-        var expectedMountCount = protectedConfig ? 3 : 2;
-        var mountsMatch = inspection.Mounts.Count == expectedMountCount &&
-            HasSingleMount(inspection.Mounts, ContainerMount, "bind", root, readWrite: true) &&
-            HasSingleMount(inspection.Mounts, RuntimeRoot, "tmpfs", source: null, readWrite: true) &&
+        var expectedBindMountCount = protectedConfig ? 2 : 1;
+        var bindMounts = inspection.Mounts.Where(mount => string.Equals(mount.Type, "bind", StringComparison.Ordinal)).ToArray();
+        var tmpfsMounts = inspection.Mounts.Where(mount => string.Equals(mount.Type, "tmpfs", StringComparison.Ordinal)).ToArray();
+        var configuredTmpfsMatches = inspection.ConfiguredTmpfs.Count == 1 &&
+            inspection.ConfiguredTmpfs.TryGetValue(RuntimeRoot, out var tmpfsOptions) &&
+            string.Equals(tmpfsOptions, RuntimeTmpfsOptions, StringComparison.Ordinal);
+        var mountsMatch = bindMounts.Length == expectedBindMountCount &&
+            inspection.Mounts.Count == bindMounts.Length + tmpfsMounts.Length &&
+            tmpfsMounts.Length <= 1 &&
+            configuredTmpfsMatches &&
+            (tmpfsMounts.Length == 0 || HasSingleMount(tmpfsMounts, RuntimeRoot, "tmpfs", source: null, readWrite: true)) &&
+            HasSingleMount(bindMounts, ContainerMount, "bind", root, readWrite: true) &&
             (!protectedConfig || HasSingleMount(
-                inspection.Mounts,
+                bindMounts,
                 ContainerMount + "/.git/config",
                 "bind",
                 Path.Combine(root, ".git", "config"),
@@ -689,6 +698,18 @@ public sealed class DockerContainerManager : IHostedService
                 ? rw.GetBoolean()
                 : null,
             GetString(mount, "Type") ?? string.Empty)).ToArray();
+        var configuredTmpfs = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (hostConfig.TryGetProperty("Tmpfs", out var tmpfsJson) && tmpfsJson.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var tmpfs in tmpfsJson.EnumerateObject())
+            {
+                if (tmpfs.Value.ValueKind == JsonValueKind.String)
+                {
+                    configuredTmpfs[tmpfs.Name] = tmpfs.Value.GetString()!;
+                }
+            }
+        }
+
         var internalIps = new Dictionary<string, string>(StringComparer.Ordinal);
         var ports = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (root.TryGetProperty("NetworkSettings", out var networkSettings))
@@ -742,6 +763,7 @@ public sealed class DockerContainerManager : IHostedService
             state.TryGetProperty("ExitCode", out var exitCode) && exitCode.TryGetInt32(out var exit) ? exit : null,
             state.TryGetProperty("OOMKilled", out var oom) && oom.ValueKind is JsonValueKind.True or JsonValueKind.False ? oom.GetBoolean() : null,
             hostConfig.TryGetProperty("Memory", out var memory) && memory.TryGetInt64(out var bytes) ? bytes : 0,
+            configuredTmpfs,
             labels,
             mounts,
             internalIps.Count == 0 ? null : internalIps,
@@ -933,6 +955,7 @@ public sealed class DockerContainerManager : IHostedService
         int? ExitCode,
         bool? OomKilled,
         long MemoryBytes,
+        IReadOnlyDictionary<string, string> ConfiguredTmpfs,
         IReadOnlyDictionary<string, string> Labels,
         IReadOnlyList<ContainerMountInfo> Mounts,
         IReadOnlyDictionary<string, string>? InternalIpAddresses,

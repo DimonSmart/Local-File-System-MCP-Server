@@ -189,6 +189,33 @@ public sealed class DockerContainerManagerTests
     }
 
     [Fact]
+    public async Task StatusRejectsUnexpectedConfiguredTmpfs()
+    {
+        using var directory = new TemporaryDirectory();
+        var project = ProjectCatalog.ForSingleRoot(ServerRoot.Resolve(directory.RootPath)).Projects[0];
+        var name = ContainerName(project);
+        var docker = new FakeDockerCli((args, _) => args[0] switch
+        {
+            "info" => Success("27.0.0"),
+            "inspect" => Success(Inspection(
+                project,
+                name,
+                "running",
+                configuredTmpfs: new Dictionary<string, string>
+                {
+                    ["/run/localfs-mcp"] = "rw,size=16m"
+                })),
+            _ => throw new InvalidOperationException($"Unexpected Docker command: {string.Join(' ', args)}")
+        });
+        var manager = CreateManager(project, docker);
+
+        var error = await Assert.ThrowsAsync<ProcessOperationException>(() => manager.GetStatusAsync(project));
+
+        Assert.Equal("container_unusable", error.Code);
+        Assert.DoesNotContain(docker.Calls, call => call[0] == "stats");
+    }
+
+    [Fact]
     public async Task StatusRejectsProtectedConfigMountWithoutReportedAccessMode()
     {
         using var directory = new TemporaryDirectory();
@@ -306,7 +333,11 @@ public sealed class DockerContainerManagerTests
                 "info" => Success("27.0.0"),
                 "inspect" => ++inspectCount == 1
                     ? new DockerCommandResult(1, string.Empty, $"Error: No such object: {name}")
-                    : Success(Inspection(project, name, inspectCount == 2 ? "created" : "running")),
+                    : Success(Inspection(
+                        project,
+                        name,
+                        inspectCount == 2 ? "created" : "running",
+                        mounts: inspectCount == 2 ? CreateCreatedMounts(project, protectedConfig: false) : null)),
                 "create" or "start" or "exec" => Success(string.Empty),
                 _ => throw new InvalidOperationException($"Unexpected Docker command: {string.Join(' ', args)}")
             });
@@ -367,7 +398,12 @@ public sealed class DockerContainerManagerTests
             "info" => Success("27.0.0"),
             "inspect" => ++inspectCount == 1
                 ? new DockerCommandResult(1, string.Empty, $"Error: No such object: {name}")
-                : Success(Inspection(project, name, inspectCount == 2 ? "created" : "running", protectedConfig: true)),
+                : Success(Inspection(
+                    project,
+                    name,
+                    inspectCount == 2 ? "created" : "running",
+                    protectedConfig: true,
+                    mounts: inspectCount == 2 ? CreateCreatedMounts(project, protectedConfig: true) : null)),
             "create" or "start" or "exec" => Success(string.Empty),
             _ => throw new InvalidOperationException($"Unexpected Docker command: {string.Join(' ', args)}")
         });
@@ -434,7 +470,8 @@ public sealed class DockerContainerManagerTests
         bool includeNetwork = false,
         long memoryBytes = 0,
         bool protectedConfig = false,
-        object[]? mounts = null)
+        object[]? mounts = null,
+        Dictionary<string, string>? configuredTmpfs = null)
     {
         var networks = includeNetwork
             ? new Dictionary<string, object?> { ["bridge"] = new { IPAddress = "172.18.0.2" } }
@@ -460,7 +497,14 @@ public sealed class DockerContainerManagerTests
                     }
                 },
                 State = new { Status = state, ExitCode = exitCode, OOMKilled = oomKilled },
-                HostConfig = new { Memory = memoryBytes },
+                HostConfig = new
+                {
+                    Memory = memoryBytes,
+                    Tmpfs = configuredTmpfs ?? new Dictionary<string, string>
+                    {
+                        ["/run/localfs-mcp"] = "rw,nosuid,nodev,size=16m,mode=1777"
+                    }
+                },
                 Mounts = mounts ?? CreateMounts(project, protectedConfig),
                 NetworkSettings = new { Networks = networks, Ports = ports }
             }
@@ -479,6 +523,26 @@ public sealed class DockerContainerManagerTests
         if (protectedConfig)
         {
             mounts.Add(new { Type = "bind", Source = Path.Combine(project.Root.Path, ".git", "config"), Destination = "/workspace/.git/config", RW = false });
+        }
+
+        return mounts.ToArray();
+    }
+
+    private static object[] CreateCreatedMounts(ConfiguredProject project, bool protectedConfig)
+    {
+        var mounts = new List<object>
+        {
+            new { Type = "bind", Source = project.Root.Path, Destination = "/workspace", RW = true }
+        };
+        if (protectedConfig)
+        {
+            mounts.Add(new
+            {
+                Type = "bind",
+                Source = Path.Combine(project.Root.Path, ".git", "config"),
+                Destination = "/workspace/.git/config",
+                RW = false
+            });
         }
 
         return mounts.ToArray();
