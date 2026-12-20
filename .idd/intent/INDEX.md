@@ -35,3 +35,6 @@ opened.
 | IDD-0005 | Spec | MCP contract | Agent-facing discovery, responses, and errors |
 | IDD-0006 | ADR | Architecture | Target .NET and MCP stack |
 | IDD-0007 | ADR | Architecture | Modular service boundaries |
+| IDD-0008 | Spec | Docker execution | Persistent per-root container and opt-in development secret forwarding |
+| IDD-0009 | Spec | Configured projects | JSON project catalog, optional aliases, per-call selection, and Docker defaults |
+| IDD-0010 | Spec | Host Git push | Explicit project-scoped push with host-only credentials and a verified destination |
