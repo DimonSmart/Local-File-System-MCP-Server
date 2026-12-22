@@ -111,6 +111,7 @@ public sealed class McpTransportTests
         using var projectList = JsonDocument.Parse(Assert.Single(projects.Content.OfType<TextContentBlock>()).Text);
         var listedProjects = projectList.RootElement.GetProperty("projects");
         Assert.Equal("First", listedProjects[0].GetProperty("projectId").GetString());
+        Assert.False(listedProjects[0].GetProperty("gitPushEnabled").GetBoolean());
         Assert.Equal("second", listedProjects[1].GetProperty("projectId").GetString());
         Assert.False(listedProjects[0].TryGetProperty("sharedRootWith", out _));
         Assert.False(listedProjects[1].TryGetProperty("sharedRootWith", out _));
@@ -425,6 +426,8 @@ public sealed class McpTransportTests
         var readManyTool = Assert.Single(tools, tool => tool.Name == "fs_read_many");
         Assert.Contains("one-based inclusive line range", tool.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("multiple files", readManyTool.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(tool.ProtocolTool.OutputSchema);
+        Assert.NotNull(readManyTool.ProtocolTool.OutputSchema);
 
         var result = await client.CallToolAsync("fs_read", new Dictionary<string, object?>
         {
@@ -436,7 +439,11 @@ public sealed class McpTransportTests
         using var response = JsonDocument.Parse(content);
 
         Assert.NotEqual(true, result.IsError);
-        Assert.Equal("second\nthird", response.RootElement.GetProperty("content").GetString());
+        var file = result.StructuredContent!.Value;
+        Assert.True(JsonElement.DeepEquals(response.RootElement, file));
+        Assert.Equal(2, file.GetProperty("startLine").GetInt32());
+        Assert.Equal(3, file.GetProperty("endLine").GetInt32());
+        Assert.Equal("second\nthird", file.GetProperty("content").GetString());
         Assert.Equal(3, response.RootElement.GetProperty("totalLines").GetInt32());
         Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant(), response.RootElement.GetProperty("sha256").GetString());
         Assert.False(response.RootElement.GetProperty("isBinary").GetBoolean());
@@ -482,7 +489,8 @@ public sealed class McpTransportTests
         using var response = JsonDocument.Parse(Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
 
         Assert.NotEqual(true, result.IsError);
-        var reads = response.RootElement.EnumerateArray().ToArray();
+        Assert.True(JsonElement.DeepEquals(response.RootElement, result.StructuredContent!.Value));
+        var reads = result.StructuredContent.Value.GetProperty("files").EnumerateArray().ToArray();
         Assert.Equal(2, reads.Length);
         Assert.Equal("visible.txt", reads[0].GetProperty("path").GetString());
         Assert.Equal("second\nthird", reads[0].GetProperty("content").GetString());
@@ -630,7 +638,9 @@ public sealed class McpTransportTests
         });
         await using var client = await McpClient.CreateAsync(transport);
 
-        var tool = Assert.Single(await client.ListToolsAsync(), tool => tool.Name == "fs_write");
+        var tools = await client.ListToolsAsync();
+        var tool = Assert.Single(tools, tool => tool.Name == "fs_write");
+        Assert.NotNull(Assert.Single(tools, t => t.Name == "fs_write_many").ProtocolTool.OutputSchema);
         Assert.Contains("expectedPreviousSha256", tool.Description, StringComparison.Ordinal);
         Assert.Contains("UTF-8", tool.Description, StringComparison.OrdinalIgnoreCase);
 
@@ -661,6 +671,25 @@ public sealed class McpTransportTests
         Assert.NotEqual(true, overwritten.IsError);
         Assert.False(overwrittenResponse.RootElement.GetProperty("created").GetBoolean());
         Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(secondText))).ToLowerInvariant(), overwrittenResponse.RootElement.GetProperty("sha256").GetString());
+
+        var batch = await client.CallToolAsync("fs_write_many", new Dictionary<string, object?>
+        {
+            ["requests"] = new object[]
+            {
+                new { path = "one.txt", content = "one" },
+                new { path = "new/nested/notes.txt", content = "stale", expectedPreviousSha256 = firstHash },
+                new { path = "../outside/blocked.txt", content = "blocked" },
+                new { path = "two.txt", content = "two" }
+            }
+        });
+        Assert.NotEqual(true, batch.IsError);
+        var files = batch.StructuredContent!.Value.GetProperty("files");
+        Assert.True(files[0].GetProperty("created").GetBoolean());
+        Assert.Equal("content_hash_mismatch", files[1].GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal("path_outside_root", files[2].GetProperty("error").GetProperty("code").GetString());
+        Assert.Equal("two.txt", files[3].GetProperty("path").GetString());
+        Assert.Equal("one", File.ReadAllText(Path.Combine(directory.RootPath, "one.txt")));
+        Assert.Equal("two", File.ReadAllText(Path.Combine(directory.RootPath, "two.txt")));
 
         var staleHash = await client.CallToolAsync("fs_write", new Dictionary<string, object?>
         {
@@ -849,7 +878,8 @@ public sealed class McpTransportTests
         Assert.Equal("visible.txt", Assert.Single(globResponse.RootElement.GetProperty("paths").EnumerateArray()).GetString());
         Assert.Equal("fs_glob", globTool.Name);
         Assert.NotEqual(true, readMany.IsError);
-        Assert.Equal("visible.txt", readManyResponse.RootElement[0].GetProperty("path").GetString());
+        Assert.Equal("visible.txt", readManyResponse.RootElement.GetProperty("files")[0].GetProperty("path").GetString());
+        Assert.Contains("git_push", processTool.Description, StringComparison.Ordinal);
         Assert.Equal("fs_read_many", readManyTool.Name);
         Assert.NotEqual(true, tree.IsError);
         Assert.Equal("visible.txt", treeResponse.RootElement.GetProperty("entries")[0].GetProperty("path").GetString());

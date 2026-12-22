@@ -16,7 +16,7 @@ public sealed class ProjectTools(ProjectCatalog catalog)
     };
 
     [McpServerTool(Name = "list_projects")]
-    [Description("Lists configured project aliases and aliases that share the same canonical root. Catalog mode returns configured projects; single-root --root mode returns an empty list because it has no project aliases.")]
+    [Description("Lists project aliases, the per-project gitPushEnabled setting for git_push, and shared-root peers. This does not check credentials or origin. Catalog mode returns configured projects; single-root --root mode returns an empty list because it has no project aliases.")]
     public CallToolResult ListProjects()
     {
         var result = new { projects = catalog.ListProjects() };

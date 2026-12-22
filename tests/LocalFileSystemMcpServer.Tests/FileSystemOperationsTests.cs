@@ -578,17 +578,19 @@ public sealed class FileSystemOperationsTests
         var outside = directory.CreateSiblingDirectory("outside");
         File.WriteAllText(System.IO.Path.Combine(outside, "secret.txt"), "outside");
         File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "visible.txt"), "inside");
-        File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "large.txt"), new string('a', 65_537));
+        File.WriteAllText(System.IO.Path.Combine(directory.RootPath, "large.txt"), "skip\r\nα\r\n" + new string('a', 65_537) + "\nlast");
         Directory.CreateSymbolicLink(System.IO.Path.Combine(directory.RootPath, "outside-link"), outside);
         var operations = CreateOperations(directory.RootPath);
 
-        var result = await operations.ReadManyAsync([new FileSystemReadRequest("large.txt")]);
+        var result = await operations.ReadManyAsync([new FileSystemReadRequest("large.txt", 2, 4)]);
         var traversal = await Assert.ThrowsAsync<FileSystemOperationException>(
             () => operations.ReadManyAsync([new FileSystemReadRequest("visible.txt"), new FileSystemReadRequest("../outside/secret.txt")]));
         var symlink = await Assert.ThrowsAsync<FileSystemOperationException>(
             () => operations.ReadManyAsync([new FileSystemReadRequest("outside-link/secret.txt")]));
 
         Assert.True(result[0].Truncated);
+        Assert.Equal(2, result[0].StartLine);
+        Assert.Equal(3, result[0].EndLine);
         Assert.Equal(65_536, Encoding.UTF8.GetByteCount(result[0].Content ?? string.Empty));
         Assert.Equal("path_outside_root", traversal.Code);
         Assert.Equal("path_outside_root", symlink.Code);

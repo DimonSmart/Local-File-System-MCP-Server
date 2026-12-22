@@ -14,7 +14,7 @@ public sealed record ConfiguredProject(
     bool GitPushEnabled,
     IReadOnlyList<string> SharedRootWith);
 
-public sealed record ProjectListItem(string ProjectId, IReadOnlyList<string>? SharedRootWith);
+public sealed record ProjectListItem(string ProjectId, bool GitPushEnabled, IReadOnlyList<string>? SharedRootWith);
 
 public sealed class ProjectSelectionException(string code, string message) : Exception(message)
 {
@@ -184,6 +184,7 @@ public sealed class ProjectCatalog
     public IReadOnlyList<ProjectListItem> ListProjects() => IsCatalogMode
         ? Projects.Select(project => new ProjectListItem(
             project.Alias!,
+            project.GitPushEnabled,
             project.SharedRootWith.Count == 0 ? null : project.SharedRootWith)).ToArray()
         : [];
 

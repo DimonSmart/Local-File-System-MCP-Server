@@ -92,6 +92,8 @@ public sealed class ProjectCatalogTests
         var catalog = ProjectCatalog.Load(configPath);
 
         Assert.True(catalog.IsGitConfigProtected(catalog.Resolve("push-enabled").Root));
+        Assert.True(catalog.ListProjects()[0].GitPushEnabled);
+        Assert.False(catalog.ListProjects()[1].GitPushEnabled);
         Assert.True(catalog.IsGitConfigProtected(catalog.Resolve("shared-peer").Root));
         Assert.False(catalog.IsGitConfigProtected(catalog.Resolve("separate").Root));
         Assert.Equal(sharedRoot, catalog.Resolve("shared-peer").Root.Path);

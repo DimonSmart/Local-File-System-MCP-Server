@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace LocalFileSystemMcpServer.FileSystem;
@@ -18,11 +19,24 @@ public sealed record FileSystemReadResult(
     int? TotalLines,
     string Sha256,
     string? Content,
-    bool Truncated);
+    bool Truncated,
+    int? StartLine = null,
+    int? EndLine = null);
 
 public sealed record FileSystemDirectoryCreateResult(string Path, bool Created);
 
 public sealed record FileSystemWriteResult(string Path, bool Created, long SizeBytes, string Sha256);
+
+public sealed record FileSystemWriteRequest(string Path, string Content, string? ExpectedPreviousSha256 = null);
+
+public sealed record FileSystemWriteError(string Code, string Message);
+
+public sealed record FileSystemWriteItemResult(
+    string Path,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Created = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? SizeBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sha256 = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FileSystemWriteError? Error = null);
 
 public sealed record FileSystemTextReplacement(string OldText, string NewText);
 
@@ -255,6 +269,37 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver, Protec
         {
             throw new FileSystemOperationException("invalid_path", $"The relative path is invalid: {exception.Message}");
         }
+    }
+
+    public async Task<IReadOnlyList<FileSystemWriteItemResult>> WriteManyAsync(
+        IReadOnlyList<FileSystemWriteRequest> requests,
+        CancellationToken cancellationToken = default)
+    {
+        if (requests is null)
+            throw new FileSystemOperationException("invalid_request", "Provide a list of file writes.");
+
+        var results = new List<FileSystemWriteItemResult>(requests.Count);
+        foreach (var request in requests)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (request?.Path is null || request.Content is null)
+            {
+                results.Add(new(request?.Path ?? "", Error: new("invalid_request", "Each write requires path and content.")));
+                continue;
+            }
+
+            try
+            {
+                var write = await WriteAsync(request.Path, request.Content, request.ExpectedPreviousSha256, cancellationToken);
+                results.Add(new(write.Path, write.Created, write.SizeBytes, write.Sha256));
+            }
+            catch (FileSystemOperationException exception)
+            {
+                results.Add(new(request.Path, Error: new(exception.Code, exception.Message)));
+            }
+        }
+
+        return results;
     }
 
     public async Task<FileSystemWriteResult> WriteAsync(
@@ -1535,7 +1580,18 @@ public sealed class FileSystemOperations(RootedPathResolver pathResolver, Protec
             var lines = GetLines(text);
             var selectedText = SelectLines(text, lines, relativePath, startLine, endLine);
             var (content, truncated) = LimitContent(selectedText);
-            return new FileSystemReadResult(relativePath, false, bytes.LongLength, lines.Count, sha256, content, truncated);
+            var firstLine = startLine ?? 1;
+            var lastLine = endLine ?? lines.Count;
+            if (truncated)
+            {
+                var endOffset = lines[firstLine - 1].Start + content.Length;
+                lastLine = firstLine;
+                while (lastLine < lines.Count && lines[lastLine].Start < endOffset)
+                    lastLine++;
+            }
+
+            return new FileSystemReadResult(relativePath, false, bytes.LongLength, lines.Count, sha256, content, truncated,
+                lines.Count == 0 ? null : firstLine, lines.Count == 0 ? null : lastLine);
         }
         catch (FileNotFoundException)
         {

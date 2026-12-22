@@ -101,8 +101,20 @@ public sealed class FileSystemTools(ProjectOperationResolver projects)
         }
     }
 
-    [McpServerTool(Name = "fs_read")]
-    [Description("Reads an existing UTF-8 text file under the selected server root, returning its text, total line count, SHA-256 hash, size in bytes, and an explicit truncation flag. Optionally select a one-based inclusive line range. Text output is limited to 65,536 UTF-8 bytes; binary files are identified with content omitted. Absolute paths and paths that resolve outside the root are rejected. Errors include a machine-readable code and corrective message.")]
+    private sealed record FileBatch<T>(IReadOnlyList<T> Files);
+
+    private static CallToolResult StructuredResult<T>(T result)
+    {
+        var data = JsonSerializer.SerializeToElement(result, JsonOptions);
+        return new CallToolResult
+        {
+            StructuredContent = data,
+            Content = [new TextContentBlock { Text = data.GetRawText() }]
+        };
+    }
+
+    [McpServerTool(Name = "fs_read", UseStructuredContent = true, OutputSchemaType = typeof(FileSystemReadResult))]
+    [Description("Reads an existing UTF-8 text file under the selected server root, returning structured text content, actual startLine and endLine, total line count, SHA-256 hash, size in bytes, and an explicit truncation flag. Optionally select a one-based inclusive line range. Text output is limited to 65,536 UTF-8 bytes; binary files are identified with content omitted. Absolute paths and paths that resolve outside the root are rejected. Errors include a machine-readable code and corrective message.")]
     public async Task<CallToolResult> Read(
         [Description("Existing file path relative to the selected server root.")] string path,
         [Description("Optional one-based first line to return. Omit both line numbers to read the whole file.")] int? startLine = null,
@@ -114,10 +126,7 @@ public sealed class FileSystemTools(ProjectOperationResolver projects)
         {
             var operations = projects.Resolve(projectId).FileSystem;
             var read = await operations.ReadAsync(path, startLine, endLine, cancellationToken);
-            return new CallToolResult
-            {
-                Content = [new TextContentBlock { Text = JsonSerializer.Serialize(read, JsonOptions) }]
-            };
+            return StructuredResult(read);
         }
         catch (ProjectSelectionException exception)
         {
@@ -134,8 +143,8 @@ public sealed class FileSystemTools(ProjectOperationResolver projects)
         }
     }
 
-    [McpServerTool(Name = "fs_read_many")]
-    [Description("Reads multiple files under the selected server root, returning one fs_read result per request in the same order. Each request can select a one-based inclusive line range; results include file size, full-file SHA-256, total line count, UTF-8 text or binary identification, and an explicit truncation flag. If any path or range is invalid, the tool returns an actionable coded error. Absolute paths and paths that resolve outside the root, including through symbolic links or Windows junctions, are rejected.")]
+    [McpServerTool(Name = "fs_read_many", UseStructuredContent = true, OutputSchemaType = typeof(FileBatch<FileSystemReadResult>))]
+    [Description("Reads multiple files under the selected server root, returning a structured files array with one fs_read result per request in the same order. Each request can select a one-based inclusive line range; results include file size, full-file SHA-256, total line count, UTF-8 text or binary identification, and an explicit truncation flag. If any path or range is invalid, the tool returns an actionable coded error. Absolute paths and paths that resolve outside the root, including through symbolic links or Windows junctions, are rejected.")]
     public async Task<CallToolResult> ReadMany(
         [Description("File requests to read. Each request has a root-relative path and may include one-based inclusive startLine and endLine values.")] FileSystemReadRequest[] requests,
         [Description("Project alias from list_projects. Required in catalog mode and omitted with --root startup.")] string? projectId = null,
@@ -145,10 +154,7 @@ public sealed class FileSystemTools(ProjectOperationResolver projects)
         {
             var operations = projects.Resolve(projectId).FileSystem;
             var reads = await operations.ReadManyAsync(requests, cancellationToken);
-            return new CallToolResult
-            {
-                Content = [new TextContentBlock { Text = JsonSerializer.Serialize(reads, JsonOptions) }]
-            };
+            return StructuredResult(new FileBatch<FileSystemReadResult>(reads));
         }
         catch (ProjectSelectionException exception)
         {
@@ -211,6 +217,34 @@ public sealed class FileSystemTools(ProjectOperationResolver projects)
             {
                 Content = [new TextContentBlock { Text = JsonSerializer.Serialize(result, JsonOptions) }]
             };
+        }
+        catch (ProjectSelectionException exception)
+        {
+            return ProjectToolErrors.Create(exception);
+        }
+        catch (FileSystemOperationException exception)
+        {
+            var error = new { error = new { code = exception.Code, message = exception.Message } };
+            return new CallToolResult
+            {
+                IsError = true,
+                Content = [new TextContentBlock { Text = JsonSerializer.Serialize(error, JsonOptions) }]
+            };
+        }
+    }
+
+    [McpServerTool(Name = "fs_write_many", UseStructuredContent = true, OutputSchemaType = typeof(FileBatch<FileSystemWriteItemResult>))]
+    [Description("Creates or overwrites multiple UTF-8 files independently in one project. Returns a structured files array in request order with each path and either created, sizeBytes and sha256 or a coded error. A failed write does not stop or undo others. The same root and protected Git config restrictions as fs_write apply.")]
+    public async Task<CallToolResult> WriteMany(
+        [Description("Each item requires a root-relative path and text content. Optional expectedPreviousSha256 requires an existing matching file.")] FileSystemWriteRequest[] requests,
+        [Description("Project alias from list_projects. Required in catalog mode and omitted with --root startup.")] string? projectId = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var operations = projects.Resolve(projectId).FileSystem;
+            var writes = await operations.WriteManyAsync(requests, cancellationToken);
+            return StructuredResult(new FileBatch<FileSystemWriteItemResult>(writes));
         }
         catch (ProjectSelectionException exception)
         {
