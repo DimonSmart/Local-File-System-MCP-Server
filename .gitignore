@@ -5,6 +5,7 @@
 
 # dotenv files
 .env
+/.mcp/
 
 # User-specific files
 *.rsuser
