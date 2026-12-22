@@ -55,6 +55,7 @@ public sealed class DockerContainerManagerTests
         var status = await manager.GetStatusAsync(project);
 
         Assert.True(status.ContainerExists);
+        Assert.Equal("dev:latest", status.Image);
         Assert.Equal("exited", status.State);
         Assert.Equal(137, status.ExitCode);
         Assert.True(status.OomKilled);
@@ -82,6 +83,7 @@ public sealed class DockerContainerManagerTests
         var restart = await Assert.ThrowsAsync<ProcessOperationException>(() => manager.RestartLockedAsync(project));
 
         Assert.False(status.ContainerExists);
+        Assert.Null(status.Image);
         Assert.Equal("container_not_found", restart.Code);
         Assert.DoesNotContain(docker.Calls, call => call[0] == "create");
         Assert.DoesNotContain(docker.Calls, call => call[0] == "restart");
@@ -105,6 +107,7 @@ public sealed class DockerContainerManagerTests
         var status = await manager.GetStatusAsync(project);
 
         Assert.True(status.LiveStatisticsAvailable);
+        Assert.Equal("dev:latest", status.Image);
         Assert.Equal(32L * 1024 * 1024, status.MemoryUsageBytes);
         Assert.Equal(4L * 1024 * 1024 * 1024, status.EffectiveMemoryLimitBytes);
         Assert.Equal(12.5, status.CpuPercent);

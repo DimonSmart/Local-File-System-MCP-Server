@@ -112,6 +112,7 @@ public sealed class McpTransportTests
         var listedProjects = projectList.RootElement.GetProperty("projects");
         Assert.Equal("First", listedProjects[0].GetProperty("projectId").GetString());
         Assert.False(listedProjects[0].GetProperty("gitPushEnabled").GetBoolean());
+        Assert.False(listedProjects[0].TryGetProperty("image", out _));
         Assert.Equal("second", listedProjects[1].GetProperty("projectId").GetString());
         Assert.False(listedProjects[0].TryGetProperty("sharedRootWith", out _));
         Assert.False(listedProjects[1].TryGetProperty("sharedRootWith", out _));

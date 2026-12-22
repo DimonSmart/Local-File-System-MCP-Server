@@ -123,7 +123,7 @@ public sealed class ProcessTools(ProjectOperationResolver projects)
         });
 
     [McpServerTool(Name = "container_status")]
-    [Description("Returns a timestamped Docker container snapshot for the selected project. This operation is available only in Docker mode and never creates a container. It reports lifecycle and health fields, configured and effective memory limits, memory use, CPU percent, PIDs, network and block byte counters, network addresses, published ports, and shared-root aliases when Docker provides them. Missing metrics are omitted, not reported as zero; stopped containers retain inspection fields and mark live statistics unavailable. Docker unavailability or an incompatible project mount returns a coded error.")]
+    [Description("Returns a timestamped Docker container snapshot for the selected project. This operation is available only in Docker mode and never creates a container. For an existing container, image identifies the original Docker image. Local changes persist across restarts. Ask the server operator for a different image if needed. Reports lifecycle, health, resource limits and usage, network and block I/O, addresses, ports and shared-root aliases. Missing metrics are omitted, not reported as zero; stopped containers retain inspection fields and mark live statistics unavailable. Docker unavailability or an incompatible project mount returns a coded error.")]
     public Task<CallToolResult> ContainerStatus(
         [Description("Project alias from list_projects. Required in catalog mode and omitted with --root startup.")] string? projectId = null) =>
         ExecuteAsync(() =>

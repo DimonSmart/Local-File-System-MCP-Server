@@ -4,7 +4,10 @@ using LocalFileSystemMcpServer.FileSystem;
 
 namespace LocalFileSystemMcpServer.Projects;
 
-public sealed record ProjectDockerSettings(string? Image, int? MemoryMb);
+public sealed record ProjectDockerSettings(string? Image, int? MemoryMb)
+{
+    public string? ResolveImage(string? serverDefault) => Image ?? serverDefault;
+}
 
 public sealed record ConfiguredProject(
     string Key,
@@ -14,7 +17,7 @@ public sealed record ConfiguredProject(
     bool GitPushEnabled,
     IReadOnlyList<string> SharedRootWith);
 
-public sealed record ProjectListItem(string ProjectId, bool GitPushEnabled, IReadOnlyList<string>? SharedRootWith);
+public sealed record ProjectListItem(string ProjectId, bool GitPushEnabled, string? Image, IReadOnlyList<string>? SharedRootWith);
 
 public sealed class ProjectSelectionException(string code, string message) : Exception(message)
 {
@@ -181,10 +184,11 @@ public sealed class ProjectCatalog
             $"Project '{projectId}' is not configured. Use list_projects to select one of: {configuredAliases}.");
     }
 
-    public IReadOnlyList<ProjectListItem> ListProjects() => IsCatalogMode
+    public IReadOnlyList<ProjectListItem> ListProjects(bool dockerEnabled, string? serverImage) => IsCatalogMode
         ? Projects.Select(project => new ProjectListItem(
             project.Alias!,
             project.GitPushEnabled,
+            dockerEnabled ? project.Docker.ResolveImage(serverImage) : null,
             project.SharedRootWith.Count == 0 ? null : project.SharedRootWith)).ToArray()
         : [];
 

@@ -44,6 +44,10 @@ public sealed class ProjectCatalogTests
         Assert.Equal("dev:latest", alpha.Docker.Image);
         Assert.Equal(8192, alpha.Docker.MemoryMb);
         Assert.Equal("special:latest", beta.Docker.Image);
+        var projects = catalog.ListProjects(dockerEnabled: true, serverImage: "global:latest");
+        Assert.Equal("dev:latest", projects[0].Image);
+        Assert.Equal("special:latest", projects[1].Image);
+        Assert.All(catalog.ListProjects(dockerEnabled: false, serverImage: "global:latest"), item => Assert.Null(item.Image));
         Assert.Equal(4096, beta.Docker.MemoryMb);
         Assert.True(beta.GitPushEnabled);
         Assert.False(alpha.GitPushEnabled);
@@ -59,15 +63,17 @@ public sealed class ProjectCatalogTests
         {
           "projects": [
             { "path": "./Shared", "alias": "first" },
-            { "path": "./Shared", "alias": "second" },
+            { "path": "./Shared", "alias": "second", "docker": { "image": "custom:latest" } },
             { "path": "./Separate", "alias": "solo" }
           ]
         }
         """);
 
-        var projects = ProjectCatalog.Load(configPath).ListProjects();
+        var projects = ProjectCatalog.Load(configPath).ListProjects(dockerEnabled: true, serverImage: "global:latest");
 
         Assert.Equal(["first", "second", "solo"], projects.Select(project => project.ProjectId));
+        Assert.Equal("global:latest", projects[0].Image);
+        Assert.Equal("custom:latest", projects[1].Image);
         Assert.Equal(["second"], projects[0].SharedRootWith);
         Assert.Equal(["first"], projects[1].SharedRootWith);
         Assert.Null(projects[2].SharedRootWith);
@@ -92,8 +98,10 @@ public sealed class ProjectCatalogTests
         var catalog = ProjectCatalog.Load(configPath);
 
         Assert.True(catalog.IsGitConfigProtected(catalog.Resolve("push-enabled").Root));
-        Assert.True(catalog.ListProjects()[0].GitPushEnabled);
-        Assert.False(catalog.ListProjects()[1].GitPushEnabled);
+        var projects = catalog.ListProjects(dockerEnabled: true, serverImage: null);
+        Assert.Null(projects[0].Image);
+        Assert.True(projects[0].GitPushEnabled);
+        Assert.False(projects[1].GitPushEnabled);
         Assert.True(catalog.IsGitConfigProtected(catalog.Resolve("shared-peer").Root));
         Assert.False(catalog.IsGitConfigProtected(catalog.Resolve("separate").Root));
         Assert.Equal(sharedRoot, catalog.Resolve("shared-peer").Root.Path);

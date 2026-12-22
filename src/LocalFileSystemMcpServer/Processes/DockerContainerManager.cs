@@ -63,6 +63,7 @@ public sealed record ContainerStatusResult(
     DateTimeOffset ObservedAt,
     bool ContainerExists,
     string? ContainerName,
+    string? Image,
     string? State,
     string? Health,
     int? ExitCode,
@@ -270,6 +271,7 @@ public sealed class DockerContainerManager : IHostedService
                 ObservedAt: DateTimeOffset.UtcNow,
                 ContainerExists: false,
                 ContainerName: name,
+                Image: null,
                 State: null,
                 Health: null,
                 ExitCode: null,
@@ -304,6 +306,7 @@ public sealed class DockerContainerManager : IHostedService
             DateTimeOffset.UtcNow,
             true,
             name,
+            inspection.Image,
             inspection.State,
             inspection.Health,
             inspection.State.Equals("exited", StringComparison.OrdinalIgnoreCase) || inspection.State.Equals("dead", StringComparison.OrdinalIgnoreCase)
@@ -786,7 +789,7 @@ public sealed class DockerContainerManager : IHostedService
     }
 
     private string GetImage(ConfiguredProject project) =>
-        project.Docker.Image ?? _options.Image ?? throw new ProcessOperationException(
+        project.Docker.ResolveImage(_options.Image) ?? throw new ProcessOperationException(
             "docker_image_required",
             $"Docker mode is enabled, but project '{project.Alias ?? "single-root"}' has no image. Set DockerExecution:Image or a catalog defaults.docker.image/project docker.image value.");
 
